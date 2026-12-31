@@ -434,6 +434,13 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
         keys += ("dspark/ce_loss", "dspark/l1_loss")
     if prefix == "dspine":
         keys += ("dspine/base_loss", "dspine/alignment_loss", "dspine/refinement_loss")
+    if prefix in {"dflash", "dflash2"}:
+        keys += (
+            f"{prefix}/ce_loss",
+            f"{prefix}/tv_loss",
+            f"{prefix}/tv_overlap",
+            f"{prefix}/tv_e2e_accept_len",
+        )
     if prefix == "eagle3":
         keys += ("train/simulated_acc_len",)
     else:

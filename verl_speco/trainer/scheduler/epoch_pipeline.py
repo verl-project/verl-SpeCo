@@ -313,6 +313,12 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
         raise ValueError(
             "save_interval_epochs and save_interval_steps cannot both be enabled"
         )
+    from verl_speco.integration.oldlogprob_layer_ids import validate_standalone_dflash
+
+    drafter = consumer_config.actor_rollout_ref.rollout.drafter
+    validate_standalone_dflash(
+        getattr(drafter, "speculative_algorithm", None), training, scheduled=True
+    )
     if get("num_epochs") is None and get("max_packed_tokens") is None:
         return None
     source_mode = consumer_config.speco.draft_training.get("data_source", "online")

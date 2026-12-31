@@ -31,6 +31,7 @@ import torch
 from torch import nn
 
 from verl_speco.integration.oldlogprob_layer_ids import (
+    capture_model_configs,
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
 )
@@ -300,18 +301,6 @@ def load_vllm_final_norm(
         norm._speco_target_num_hidden_layers = int(target_num_hidden_layers)
     logger.info("Loaded vLLM target final norm %s from %s", norm_name, model_path)
     return norm
-
-
-def _load_json_config(path: Any) -> dict[str, Any] | None:
-    if not path:
-        return None
-    config_path = os.path.join(os.fspath(path), "config.json")
-    try:
-        with open(config_path, encoding="utf-8") as config_file:
-            value = json.load(config_file)
-    except (OSError, json.JSONDecodeError):
-        return None
-    return value if isinstance(value, dict) else None
 
 
 class BoundedReplayCache:
@@ -859,14 +848,7 @@ class TargetFeatureReplayer:
                 "num_hidden_layers",
             )
         )
-        model_configs = [
-            value
-            for value in (
-                _load_json_config(self.drafter_cfg.get("model_path", None)),
-                _load_json_config(self.drafter_cfg.get("checkpoint_path", None)),
-            )
-            if value is not None
-        ]
+        model_configs = capture_model_configs(self.drafter_cfg, self.target_config)
         layer_ids = resolve_oldlogprob_aux_layer_ids(
             self.drafter_cfg,
             target_num_hidden_layers=self.target_num_hidden_layers,

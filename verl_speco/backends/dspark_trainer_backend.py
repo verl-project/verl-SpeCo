@@ -1033,11 +1033,14 @@ class DSparkTrainingModel(DFlashTrainingModel):
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
         separate_lattice_loss: bool = False,
+        preselected_tv_scale: Optional[torch.Tensor] = None,
     ):
         if separate_lattice_loss:
             raise ValueError("Separate lattice loss is only supported by LiLiCorr")
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
+        if preselected_tv_scale is not None:
+            raise ValueError("TV loss scaling is only supported by DFlash/DFlash2")
         if specopd_batch is not None:
             from verl_speco.backends.specopd_forward import proposal_loss
 

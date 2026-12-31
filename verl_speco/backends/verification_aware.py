@@ -79,6 +79,7 @@ class VATObjective(nn.Module):
         confidence_logits=None,
         observed_accepted=None,
         position_weights=None,
+        component_sums=None,
     ):
         if target_hidden is None:
             raise ValueError("VAT requires dflash_aux_plus_last target hidden states")
@@ -156,6 +157,14 @@ class VATObjective(nn.Module):
             blocks = row_valid[..., 0].float()
             cov_loss = ((-(log_prefix * gate).sum(-1) / valid.shape[-1]) * blocks).sum()
             cov_loss = cov_loss / blocks.sum().clamp_min(1)
+        if component_sums is not None:
+            for value, mass, weight in (
+                (kd_loss, active_weights.sum(), self.kd_weight),
+                (accept_loss, hw.sum(), self.accept_weight),
+                (cov_loss, valid[..., 0].float().sum(), self.cov_weight),
+            ):
+                if weight > 0:
+                    component_sums.append((value * weight * mass.clamp_min(1e-6), mass))
         loss = (
             self.kd_weight * kd_loss
             + self.accept_weight * accept_loss

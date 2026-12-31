@@ -58,6 +58,9 @@ from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
 from verl_speco.integration.oldlogprob_layer_ids import (
+    collected_target_layer_ids,
+    normalize_collected_hidden,
+    resolve_collected_layout,
     resolve_drafter_hidden_states_layout,
 )
 
@@ -964,6 +967,7 @@ class DrafterBaseTrainer:
         self._current_accumulation_valid_tokens: int | float = 0.0
         self._current_accumulation_vloss_sum = 0.0
         self._current_accumulation_ploss_sum = 0.0
+        self._accumulated_supervised_tokens = 0
         self._last_optimizer_valid_tokens = 0
         self._frozen_param_names = {"model.embed_tokens.weight"}
 
@@ -1511,6 +1515,9 @@ class DrafterBaseTrainer:
     def _block_drafter_config_value(self, suffix: str, default: Any) -> Any:
         training_cfg = self.config.rollout.drafter.training
         prefix = self._block_drafter_metric_prefix()
+        if prefix == "dflash2" and suffix == "loss_mode":
+            # DFlash2 scores real vocab ids, even for ordinary CE.
+            return "full_vocab"
         value = training_cfg.get(f"{prefix}_{suffix}", None)
         if value is not None:
             return value
@@ -1539,7 +1546,9 @@ class DrafterBaseTrainer:
                 metrics[key] = value
         prefix = self._block_drafter_metric_prefix()
         if f"{prefix}/loss" in sums:
-            denominator = sums.get(f"{prefix}/loss_sequences", steps)
+            denominator = sums.get(
+                f"{prefix}/loss_sequences", sums.get(f"{prefix}/loss_steps", steps)
+            )
             metrics[f"{prefix}/loss"] = sums[f"{prefix}/loss"] / max(denominator, 1)
             if prefix == "dspine":
                 for term in ("base", "alignment", "refinement"):
@@ -1646,6 +1655,25 @@ class DrafterBaseTrainer:
                     sums.get(f"{prefix}/lk_{metric_name}_sum", 0.0)
                     / lk_diagnostic_tokens
                 )
+        tv_weight = sums.get(f"{prefix}/tv_loss_weight_sum", 0.0)
+        if tv_weight > 0:
+            metrics[f"{prefix}/tv_loss"] = (
+                sums.get(f"{prefix}/tv_loss_sum", 0.0) / tv_weight
+            )
+        tv_tokens = sums.get(f"{prefix}/tv_token_count", 0.0)
+        if tv_tokens > 0:
+            metrics[f"{prefix}/tv_overlap"] = (
+                sums.get(f"{prefix}/tv_overlap_sum", 0.0) / tv_tokens
+            )
+        tv_e2e_blocks = sums.get(f"{prefix}/tv_e2e_block_count", 0.0)
+        if tv_e2e_blocks > 0:
+            # Intentionally reports expected accepted drafted tokens only
+            # (0..K-1, excluding the target model's guaranteed token; unlike
+            # greedy mean_acceptance_length which includes +1.0). Also reported
+            # as a diagnostic when tv_loss_type='tv'.
+            metrics[f"{prefix}/tv_e2e_accept_len"] = (
+                sums.get(f"{prefix}/tv_e2e_accept_len_sum", 0.0) / tv_e2e_blocks
+            )
         confidence_tokens = sums.get(f"{prefix}/confidence_weighted_token_count", 0.0)
         if confidence_tokens > 0:
             metrics[f"{prefix}/confidence_loss"] = (
@@ -1665,6 +1693,9 @@ class DrafterBaseTrainer:
             f"{prefix}/l1_weighted_token_count",
             f"{prefix}/lk_weighted_token_count",
             f"{prefix}/lk_diagnostic_token_count",
+            f"{prefix}/tv_loss_weight_sum",
+            f"{prefix}/tv_token_count",
+            f"{prefix}/tv_e2e_block_count",
             f"{prefix}/confidence_weighted_token_count",
             f"{prefix}/quality_token_count",
             f"{prefix}/accepted_length_sum",
@@ -1822,6 +1853,12 @@ class DrafterBaseTrainer:
             "lk_kl_weight_sum": f"{prefix}/lk_kl_weight_sum",
             "lk_forward_kl_sum": f"{prefix}/lk_forward_kl_sum",
             "lk_tv_sum": f"{prefix}/lk_tv_sum",
+            "tv_loss_sum": f"{prefix}/tv_loss_sum",
+            "tv_loss_weight_sum": f"{prefix}/tv_loss_weight_sum",
+            "tv_overlap_sum": f"{prefix}/tv_overlap_sum",
+            "tv_token_count": f"{prefix}/tv_token_count",
+            "tv_e2e_accept_len_sum": f"{prefix}/tv_e2e_accept_len_sum",
+            "tv_e2e_block_count": f"{prefix}/tv_e2e_block_count",
             "sanitized_rows": f"{prefix}/sanitized_rows",
             "masked_rows": f"{prefix}/masked_rows",
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
@@ -1974,6 +2011,8 @@ class DrafterBaseTrainer:
             loss_values.append(
                 loss_values[2].new_tensor(float(not local_graph.requires_grad))
             )
+        if "supervised_tokens" in loss_dict:
+            loss_values.append(loss_dict["supervised_tokens"].detach())
         loss_values = torch.stack(loss_values)
         keys, diagnostics = self._pack_training_diagnostics(loss_dict)
         if (
@@ -1983,7 +2022,7 @@ class DrafterBaseTrainer:
         ):
             # Preserve the previous precision and behavior for uncommon dtypes.
             self._record_dflash_training_metrics(loss_dict)
-            if not check_grad_graph:
+            if not check_grad_graph and "supervised_tokens" not in loss_dict:
                 return self._reduce_loss_metrics(*loss_values.unbind())
             reduced, world_size = self._reduce_loss_statistics(loss_values)
         else:
@@ -1995,6 +2034,10 @@ class DrafterBaseTrainer:
             self._accumulate_training_diagnostics(keys, diagnostic_values)
             self._last_step_metrics = self._summarize_step_metrics(
                 keys, diagnostic_values
+            )
+        if "supervised_tokens" in loss_dict:
+            self._accumulated_supervised_tokens += int(
+                reduced[len(loss_values) - 1].item()
             )
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(reduced[3].item())
@@ -4219,6 +4262,16 @@ class DrafterBaseTrainer:
         if loss_mode != "restricted_ce":
             return None
 
+        if (
+            self.backend.model_type == "dflash"
+            and getattr(self, "config", None) is not None
+            and resolve_drafter_hidden_states_layout(
+                "DFLASH", self.config.rollout.drafter.training
+            )
+            == "dflash_aux_plus_last"
+        ):
+            return None
+
         source_vocab_size = self._target_lm_head_vocab_size()
         if source_vocab_size is None or source_vocab_size <= 0:
             return None
@@ -4871,7 +4924,21 @@ class DrafterBaseTrainer:
             )
             target_logprobs = None
         hidden_states_layout = batch.get("hidden_states_layout")
-        if hidden_states_layout is None:
+        model_type = getattr(self.backend, "model_type", None)
+        if model_type in {"dflash", "dflash2"}:
+            hidden_states = normalize_collected_hidden(hidden_states)
+            hidden_states_layout = resolve_collected_layout(
+                model_type.upper(),
+                self.config.rollout.drafter.training,
+                hidden_states_layout,
+                getattr(self, "model_config", None),
+                hidden_states,
+                target_config=getattr(self.config, "model", None),
+                drafter_cfg=self.config.rollout.drafter,
+                target_layer_ids=collected_target_layer_ids(batch),
+                backend=self.backend,
+            )
+        elif hidden_states_layout is None:
             hidden_states_layout = (
                 "dflash_aux"
                 if self._is_block_drafter_backend()
@@ -6769,7 +6836,7 @@ class DrafterBaseTrainer:
         )
         block_distribution_loss_enabled = (
             self.backend.model_type
-            in {"dspark", "dsv4_dspark", "dflash", "lilicorr", "dspine"}
+            in {"dspark", "dsv4_dspark", "dflash", "dflash2", "lilicorr", "dspine"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -7491,7 +7558,7 @@ class DrafterBaseTrainer:
             )
         elif (
             self.backend.model_type
-            in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
+            in {"dflash", "dflash2", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7523,7 +7590,7 @@ class DrafterBaseTrainer:
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
             self.backend.model_type
-            in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
+            in {"dflash", "dflash2", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -7571,7 +7638,14 @@ class DrafterBaseTrainer:
                             )
                 elif (
                     self.backend.model_type
-                    in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
+                    in {
+                        "dflash",
+                        "dflash2",
+                        "dspark",
+                        "dsv4_dspark",
+                        "lilicorr",
+                        "dspine",
+                    }
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -7597,7 +7671,7 @@ class DrafterBaseTrainer:
                         )
             elif (
                 self.backend.model_type
-                in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
+                in {"dflash", "dflash2", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -7635,7 +7709,7 @@ class DrafterBaseTrainer:
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
             self.backend.model_type
-            in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
+            in {"dflash", "dflash2", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -8961,6 +9035,7 @@ class DrafterBaseTrainer:
         l_n: torch.Tensor,
         *,
         check_grad_graph: bool = False,
+        supervised_tokens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """All-reduce detached loss/token sums across the SP/DP groups.
 
@@ -8976,7 +9051,11 @@ class DrafterBaseTrainer:
                     float(not (l_v.requires_grad or l_p.requires_grad))
                 )
             )
+        if supervised_tokens is not None:
+            values.append(supervised_tokens.detach())
         metrics, world_size = self._reduce_loss_statistics(torch.stack(values))
+        if supervised_tokens is not None:
+            self._accumulated_supervised_tokens += int(metrics[-1].item())
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(metrics[3].item())
         return metrics[0], metrics[1], metrics[2], world_size
@@ -9025,6 +9104,35 @@ class DrafterBaseTrainer:
             return self.model.clip_grad_norm_(max_norm=1.0)
         return torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
 
+    def _scale_tv_loss(self, result):
+        diagnostic = result["diagnostics"]
+        extra = torch.stack(
+            (
+                result["local_num_tokens"],
+                diagnostic["lk_acceptance_sum"],
+                diagnostic["lk_diagnostic_token_count"],
+            )
+        )
+        totals, _ = self._reduce_loss_statistics(
+            torch.cat((extra.detach().float(), result["component_masses"]))
+        )
+        outer, acceptance, count = totals[:3].unbind()
+        sums = result["component_sums"]
+        if "adaptive_lk" in result:
+            a, b, eta, index = result["adaptive_lk"]
+            weight = torch.exp(-eta * acceptance / count.clamp_min(1))
+            sums = sums.clone()
+            sums[index] = weight * a + (1 - weight) * b
+        masses = totals[3:].clamp_min(1e-6)
+        # CE keeps its unit floor independently of the outer TV normalization.
+        masses[0] = masses[0].clamp_min(1)
+        # Cancel the common outer division in the trainer. The component
+        # coefficients apply before backward, including for flattened params.
+        result["total_local_ploss"] = (
+            result["total_local_ploss"] * 0 + (sums / masses).sum() * outer
+        )
+        result["normalize_by_exact_mass"] = True
+
     async def _training_step_on_batch(
         self,
         batch: dict[str, torch.Tensor],
@@ -9044,12 +9152,15 @@ class DrafterBaseTrainer:
             and accumulation_steps != 1
         ):
             raise ValueError("LiLiCorr requires one optimizer step per scheduled batch")
+        if accumulation_steps > 1 and hasattr(self.backend, "validate_tv_batch"):
+            self.backend.validate_tv_batch(self.model, batch)
         allow_zero_accumulation = batch.get("_speco_allow_zero_accumulation") is True
         if accumulation_index == 0:
             self.optimizer.zero_grad(set_to_none=True)
             self._current_accumulation_valid_tokens = 0.0
             self._current_accumulation_vloss_sum = 0.0
             self._current_accumulation_ploss_sum = 0.0
+            self._accumulated_supervised_tokens = 0
             if history and self._is_checkpoint_leader():
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
@@ -9096,6 +9207,18 @@ class DrafterBaseTrainer:
                     loss_dict = self.backend.compute_loss(
                         self.model, loss_batch, pad_size, **loss_options
                     )
+            if "component_sums" in loss_dict:
+                selector_ce = loss_dict.get("mixed_selector_ce", False)
+                if accumulation_steps != 1 and not selector_ce:
+                    raise ValueError(
+                        "Mixed TV objectives require gradient_accumulation_steps=1"
+                    )
+                # Non-TV LK/VAT retain microbatch accumulation. Their local
+                # means already equal global means on a single process.
+                if not selector_ce or (
+                    dist.is_initialized() and dist.get_world_size() > 1
+                ):
+                    self._scale_tv_loss(loss_dict)
             l_v = loss_dict["total_local_vloss"]
             l_p = loss_dict["total_local_ploss"]
             l_n = loss_dict["local_num_tokens"]
@@ -9145,7 +9268,7 @@ class DrafterBaseTrainer:
 
         # Reduce scalar loss statistics once across SP/DP groups.
         reduce_ts = training_stage_clock(self)
-        graph_options = (
+        graph_options: dict[str, Any] = (
             {"check_grad_graph": True}
             if getattr(self, "_standalone_validate_grad_graph", False)
             else {}
@@ -9156,47 +9279,46 @@ class DrafterBaseTrainer:
             )
             step_accuracy = getattr(self, "_last_step_metrics", None) or {}
         else:
+            if "supervised_tokens" in loss_dict:
+                graph_options["supervised_tokens"] = loss_dict["supervised_tokens"]
             statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
         global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+        # TV and pre-scaled selector losses can require an exact denominator
+        # below one. Ordinary CE keeps the same floor for full and split batches.
+        exact_mass = loss_dict.get("normalize_by_exact_mass", False)
         self.record_training_timing(
             "timing_s/drafter_reduce_loss", training_stage_clock(self) - reduce_ts
         )
 
+        token_weight = float(global_tokens.detach().float().item())
         if (
             getattr(self, "_standalone_validate_grad_graph", False)
             and getattr(self, "_standalone_missing_grad_graph", False)
             and (
-                float(global_tokens.detach().float().item()) > 0
-                or (accumulation_steps > 1 and allow_zero_accumulation)
+                token_weight > 0 or (accumulation_steps > 1 and allow_zero_accumulation)
             )
         ):
             raise RuntimeError(
                 "A standalone rank has no loss gradient graph while the distributed "
                 "batch requires backward; refusing distributed backward"
             )
-        token_weight = float(global_tokens.detach().float().item())
         if (
             not history
             and token_weight <= 0
             and (accumulation_steps == 1 or not allow_zero_accumulation)
         ):
-            logger.warning(
-                f"[DrafterTrainer rank {self.rank}] Step {self.training_steps + 1}: "
-                "no finite drafter target tokens, skipping optimizer step "
-                f"(local_num_tokens={float(l_n.detach().float().item()) if torch.is_tensor(l_n) else l_n}, "
-                f"local_vloss={float(l_v.detach().float().item()) if torch.is_tensor(l_v) else l_v}, "
-                f"local_ploss={float(l_p.detach().float().item()) if torch.is_tensor(l_p) else l_p})"
-            )
+            logger.warning("No finite drafter target tokens, skipping optimizer step")
             return False
-        self._current_accumulation_valid_tokens += token_weight
-        self._current_accumulation_vloss_sum += float(
-            global_vloss.detach().float().item()
-        )
-        self._current_accumulation_ploss_sum += float(
-            global_ploss.detach().float().item()
-        )
 
-        denom = global_tokens.clamp(min=1e-6 if history else 1.0)
+        self._current_accumulation_valid_tokens += token_weight
+        self._current_accumulation_vloss_sum += float(global_vloss.item())
+        self._current_accumulation_ploss_sum += float(global_ploss.item())
+        if history:
+            denom = global_tokens.clamp_min(1e-6)
+        elif exact_mass:
+            denom = torch.where(global_tokens > 0, global_tokens, 1.0)
+        else:
+            denom = global_tokens.clamp_min(1.0)
         vloss = global_vloss / denom
         ploss = global_ploss / denom
 
@@ -9222,6 +9344,7 @@ class DrafterBaseTrainer:
 
         if (
             not history
+            and "supervised_tokens" not in loss_dict
             and self.backend.model_type
             in {
                 "eagle3",
@@ -9257,9 +9380,6 @@ class DrafterBaseTrainer:
         # micro-batch divides here; accumulated loss-sum gradients divide once
         # by the combined valid-token count immediately before optimizer.step.
         local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
-        # DSpark already normalizes its component losses before producing the
-        # rank-local objective. Preserve that objective and weight it by the
-        # same CE token mass used by its ordinary single-version reduction.
         local_loss = local_loss_sum * float(reduce_world_size)
         if accumulation_steps == 1:
             local_loss = local_loss / denom
@@ -9293,11 +9413,9 @@ class DrafterBaseTrainer:
             )
             return False
         if accumulation_steps > 1:
-            accumulation_denom = float(
-                self._current_accumulation_valid_tokens
-                if history
-                else max(self._current_accumulation_valid_tokens, 1)
-            )
+            accumulation_denom = float(self._current_accumulation_valid_tokens)
+            if not history and not exact_mass:
+                accumulation_denom = max(accumulation_denom, 1.0)
             for parameter in self.model.parameters():
                 if parameter.grad is not None:
                     parameter.grad.div_(accumulation_denom)
@@ -9339,13 +9457,29 @@ class DrafterBaseTrainer:
         if self.lr_scheduler is not None:
             self.lr_scheduler.step()
         self.optimizer_steps_total += 1
-        self._last_optimizer_valid_tokens = int(self._current_accumulation_valid_tokens)
+        self._last_optimizer_valid_tokens = (
+            self._accumulated_supervised_tokens
+            if "supervised_tokens" in loss_dict
+            else int(self._current_accumulation_valid_tokens)
+        )
         self.optimizer.zero_grad(set_to_none=True)
         self.record_training_timing(
             "timing_s/drafter_optimizer", training_stage_clock(self) - optimizer_ts
         )
 
         self.training_steps += 1
+        if not history and "supervised_tokens" in loss_dict:
+            # Microbatch masses can differ. Report the same objective that
+            # produced the update, once per completed optimizer step.
+            if accumulation_steps > 1:
+                vloss = self._current_accumulation_vloss_sum / accumulation_denom
+                ploss = self._current_accumulation_ploss_sum / accumulation_denom
+                loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
+            if getattr(self.backend, "enable_standalone_training_metrics", False):
+                key = f"{self.backend.model_type}/loss"
+                sums = self._training_metric_sums
+                sums[key] = sums.get(key, 0.0) + float(loss)
+                sums[key + "_steps"] = sums.get(key + "_steps", 0.0) + 1
         if history_sample_ids is not None:
             sample_ids = history_sample_ids
             sample_count = len(history_sample_ids)

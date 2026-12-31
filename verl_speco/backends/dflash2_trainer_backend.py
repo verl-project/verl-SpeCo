@@ -25,6 +25,12 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainingModel,
 )
 from verl_speco.data.prepare_policy import resolve_dflash2_block_size
+from verl_speco.integration.dflash_loss_config import (
+    loss_number,
+    loss_choice,
+    validate_dflash_loss_settings,
+    validate_dflash2_objectives,
+)
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -52,9 +58,44 @@ class DFlash2TrainingModel(DFlashTrainingModel):
     _no_split_modules = ["DFlashDecoderLayer"]
     _auxiliary_on_empty = True
 
-    def __init__(self, *args, selector_loss_weight: float = 1.0, **kwargs):
+    def __init__(
+        self,
+        *args,
+        selector_loss_weight: float = 1.0,
+        selector_loss_type: str = "ce",
+        selector_tv_temperature: float | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
-        self.selector_loss_weight = float(selector_loss_weight)
+        self.selector_loss_weight = loss_number(
+            "selector_loss_weight",
+            1.0 if selector_loss_weight is None else selector_loss_weight,
+        )
+        self.selector_loss_type = loss_choice(
+            "selector_loss_type",
+            "ce" if selector_loss_type is None else selector_loss_type,
+        )
+        vat = self.vat_objective
+        vat_weights = (
+            (vat.kd_weight, vat.accept_weight, vat.cov_weight)
+            if vat is not None
+            else ()
+        )
+        validate_dflash2_objectives(
+            ce=self.ce_loss_alpha,
+            tv=self.tv_loss_alpha,
+            lk=self.lk_loss_alpha,
+            selector=self.selector_loss_weight,
+            selector_type=self.selector_loss_type,
+            vat_weights=vat_weights,
+        )
+        if self.opd_objective is not None:
+            raise ValueError("DFLASH2 does not support drafter_opd")
+        self.selector_tv_temperature = (
+            self.tv_temperature
+            if selector_tv_temperature is None
+            else loss_number("selector_tv_temperature", selector_tv_temperature)
+        )
         if self.loss_mode != "full_vocab":
             raise ValueError(
                 "DFlash2's candidate selector scores real vocabulary ids, so it "
@@ -62,6 +103,52 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                 "restricted/sampled vocabulary would make the selector's "
                 "candidate ids meaningless."
             )
+
+        if self.selector_loss_weight > 0 and self.selector_loss_type == "tv":
+            selector = self.draft_model.candidate_selector
+            self._selector_top_k(selector.successor_codebook.num_embeddings)
+            if not (
+                self.ce_loss_alpha
+                or self.tv_loss_alpha
+                or self.lk_loss_alpha
+                or any(vat_weights)
+            ):
+                if selector.rank < 1:
+                    raise ValueError(
+                        "DFlash2 selector-only TV requires selector_rank >= 1, "
+                        f"got {selector.rank}"
+                    )
+                # A zero CE coefficient still produces zero grads, which allow
+                # AdamW decay. Exclude the backbone before wrapping/optimization.
+                selector_params = set(selector.parameters())
+                for param in self.parameters():
+                    if param not in selector_params:
+                        param.requires_grad_(False)
+
+    def _selector_top_k(self, vocab_size: int) -> int:
+        # A checkpoint can override the fallback config. Also check the actual
+        # logit width before scoring: a one-way softmax has zero derivative.
+        top_k = min(self.draft_model.candidate_selector.top_k, vocab_size)
+        if self.selector_loss_type == "tv" and top_k < 2:
+            raise ValueError(
+                f"DFlash2 selector TV requires effective selector_top_k >= 2, got {top_k}"
+            )
+        return top_k
+
+    @property
+    def selector_ce_without_backbone_ce(self) -> bool:
+        return (
+            self.ce_loss_alpha == 0
+            and self.tv_loss_alpha == 0
+            and self.selector_loss_weight > 0
+            and self.selector_loss_type == "ce"
+        )
+
+    @property
+    def mixed_selector_ce(self) -> bool:
+        return self.selector_ce_without_backbone_ce and (
+            self.lk_loss_alpha > 0 or self.vat_objective is not None
+        )
 
     def _auxiliary_loss(
         self,
@@ -74,6 +161,8 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         active_targets,
         active_weights,
         loss_scale=None,
+        active_target_hidden=None,
+        lm_head_weight=None,
     ):
         selector = self.draft_model.candidate_selector
         if self.selector_loss_weight <= 0:
@@ -86,7 +175,7 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             active_logits = active_hidden.new_empty(
                 (0, selector.successor_codebook.num_embeddings)
             )
-        top_k = min(selector.top_k, active_logits.shape[-1])
+        top_k = self._selector_top_k(active_logits.shape[-1])
         # Detach the backbone inputs. The selector is an auxiliary head that
         # re-ranks whatever the drafter already produced, so its objective must
         # not reshape the drafter itself: torch.topk passes gradient through the
@@ -112,28 +201,75 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             selector_hidden, unary.float(), candidates, predecessor_ids
         )
 
-        # The selector can only learn on rows whose ground truth survived the
-        # drafter's own top-k; elsewhere there is no correct choice to make.
-        # Those rows are zero-weighted rather than sliced out, so the autograd
-        # graph covers the same parameters on every rank. Slicing here would
-        # make the selector parameters receive gradients only on the ranks that
-        # happened to have coverage this step, which desyncs the FSDP2/DDP
-        # gradient reduction.
-        target_hits = candidates == active_targets.unsqueeze(-1)
-        learnable = target_hits.any(dim=-1)
-        # argmax over an all-False row yields 0; the row is masked out below.
-        row_targets = torch.argmax(target_hits.int(), dim=-1)
-        per_row = F.cross_entropy(scores, row_targets, reduction="none")
-        finite = torch.isfinite(per_row)
-        per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
-        row_weights = (
-            active_weights.float()
-            * learnable.to(torch.float32)
-            * finite.to(torch.float32)
-        )
+        # Coverage and accuracy diagnostics always track the ground-truth token
+        # inside top-k even in TV mode; compute under no_grad to avoid autograd work.
+        with torch.no_grad():
+            target_hits = candidates == active_targets.unsqueeze(-1)
+            learnable = target_hits.any(dim=-1)
+            # argmax over an all-False row yields 0; masked out in CE mode below.
+            row_targets = torch.argmax(target_hits.int(), dim=-1)
+        if self.selector_loss_type == "tv":
+            if candidates.size(0) == 0:
+                # Keep the empty selector graph while avoiding a teacher read.
+                active_target_hidden = active_hidden
+            if active_target_hidden is None or lm_head_weight is None:
+                raise ValueError(
+                    "DFlash2 selector_loss_type='tv' requires "
+                    "target_last_hidden_states "
+                    "(hidden_states_layout='dflash_aux_plus_last') and lm_head_weight."
+                )
+            temp = self.selector_tv_temperature
+            n_rows = int(candidates.shape[0])
+            if n_rows > 0:
+                chunk = self.tv_chunk_size if self.tv_chunk_size > 0 else n_rows
+                cand_prob_chunks = []
+                with torch.no_grad():
+                    for start in range(0, n_rows, chunk):
+                        end = min(start + chunk, n_rows)
+                        t_logits = (
+                            F.linear(
+                                active_target_hidden[start:end], lm_head_weight
+                            ).float()
+                            / temp
+                        )
+                        logz = torch.logsumexp(t_logits, dim=-1, keepdim=True)
+                        cand_logits = torch.gather(t_logits, -1, candidates[start:end])
+                        cand_prob_chunks.append(torch.exp(cand_logits - logz))
+                target_cand_probs = torch.cat(cand_prob_chunks, dim=0)
+            else:
+                target_cand_probs = scores.new_empty(scores.shape, dtype=torch.float32)
+            selector_probs = torch.softmax(scores.float() / temp, dim=-1)
+            # The selector's proposal distribution is supported exclusively on
+            # ``candidates``, so exact full-vocabulary TV distance equals
+            # 1 - sum_{b in candidates} min(p_target(b), q_selector(b)).
+            per_row = 1.0 - torch.minimum(selector_probs, target_cand_probs).sum(dim=-1)
+            finite = torch.isfinite(per_row) & torch.isfinite(active_target_hidden).all(
+                dim=-1
+            )
+            per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
+            row_weights = active_weights.float() * finite.to(torch.float32)
+        else:
+            # The selector can only learn on rows whose ground truth survived the
+            # drafter's own top-k; elsewhere there is no correct choice to make.
+            # Those rows are zero-weighted rather than sliced out, so the autograd
+            # graph covers the same parameters on every rank. Slicing here would
+            # make the selector parameters receive gradients only on the ranks that
+            # happened to have coverage this step, which desyncs the FSDP2/DDP
+            # gradient reduction.
+            per_row = F.cross_entropy(scores, row_targets, reduction="none")
+            finite = torch.isfinite(per_row)
+            per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
+            row_weights = (
+                active_weights.float()
+                * learnable.to(torch.float32)
+                * finite.to(torch.float32)
+            )
         loss_sum = (per_row * row_weights).sum()
         weight_count = row_weights.sum()
-        selector_loss = loss_sum / weight_count.clamp_min(1e-6)
+        denominator = weight_count.clamp_min(1e-6)
+        if self.selector_ce_without_backbone_ce and not self.mixed_selector_ce:
+            denominator = torch.where(weight_count > 0, weight_count, 1.0)
+        selector_loss = loss_sum / denominator
 
         with torch.no_grad():
             scored = learnable & finite
@@ -308,20 +444,26 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_num_hidden_layers=target_num_hidden_layers,
             target_layer_ids=target_layer_ids,
             mask_token_id=mask_token_id,
-            block_size=int(training_cfg.get("dflash2_block_size", 8)),
-            num_anchors=int(training_cfg.get("dflash2_num_anchors", 512)),
-            loss_decay_gamma=float(training_cfg.get("dflash2_loss_decay_gamma", 7.0)),
-            conv_kernel_size=int(training_cfg.get("dflash2_conv_kernel_size", 2)),
-            conv_group_size=int(training_cfg.get("dflash2_conv_group_size", 16)),
-            selector_rank=int(training_cfg.get("dflash2_selector_rank", 256)),
-            selector_top_k=int(training_cfg.get("dflash2_selector_top_k", 16)),
-            selector_loss_weight=float(
-                training_cfg.get("dflash2_selector_loss_weight", 1.0)
+            block_size=self._cfg_int(training_cfg, "dflash2_block_size", 8),
+            num_anchors=self._cfg_int(training_cfg, "dflash2_num_anchors", 512),
+            loss_decay_gamma=self._cfg_float(
+                training_cfg, "dflash2_loss_decay_gamma", 7.0
+            ),
+            conv_kernel_size=self._cfg_int(training_cfg, "dflash2_conv_kernel_size", 2),
+            conv_group_size=self._cfg_int(training_cfg, "dflash2_conv_group_size", 16),
+            selector_rank=self._cfg_int(training_cfg, "dflash2_selector_rank", 256),
+            selector_top_k=self._cfg_int(training_cfg, "dflash2_selector_top_k", 16),
+            selector_loss_weight=self._cfg_float(
+                training_cfg, "dflash2_selector_loss_weight", 1.0
             ),
             architectures=["DFlash2DraftModel"],
         )
 
     def build_model(self):
+        training_cfg = self.config.rollout.drafter.training
+        validate_dflash_loss_settings("dflash2", training_cfg)
+        if (training_cfg.get("drafter_opd") or {}).get("enable"):
+            raise ValueError("DFLASH2 does not support drafter_opd")
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (
@@ -369,30 +511,68 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
+        verifier_norm = self._resolve_verifier_norm(training_cfg, target_model_path)
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+        selector_tv_temp_cfg = training_cfg.get("dflash2_selector_tv_temperature", None)
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
             block_size=block_size,
-            num_anchors=int(
-                training_cfg.get(
-                    "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                )
+            num_anchors=self._cfg_int(
+                training_cfg,
+                "dflash2_num_anchors",
+                int(getattr(drafter_config, "num_anchors", 512)),
             ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "dflash2_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
+            loss_decay_gamma=self._cfg_float(
+                training_cfg,
+                "dflash2_loss_decay_gamma",
+                float(getattr(drafter_config, "loss_decay_gamma", 7.0)),
             ),
-            selector_loss_weight=float(
-                training_cfg.get(
-                    "dflash2_selector_loss_weight",
-                    getattr(drafter_config, "selector_loss_weight", 1.0),
-                )
+            front_position_weight=self._cfg_float(
+                training_cfg, "dflash2_front_position_weight", 1.0
+            ),
+            front_position_count=self._cfg_int(
+                training_cfg, "dflash2_front_position_count", 0
+            ),
+            ce_loss_alpha=self._cfg_float(training_cfg, "dflash2_ce_loss_alpha", 1.0),
+            lk_loss_alpha=self._cfg_float(training_cfg, "dflash2_lk_loss_alpha", 0.0),
+            lk_temperature=self._cfg_float(training_cfg, "lk_temperature", 1.0),
+            lk_loss_type=str(training_cfg.get("dflash2_lk_loss_type") or "alpha"),
+            lk_hybrid_eta=self._cfg_float(training_cfg, "dflash2_lk_hybrid_eta", 3.0),
+            lk_chunk_size=self._cfg_int(training_cfg, "lk_chunk_size", 1024),
+            tv_loss_alpha=self._cfg_float(training_cfg, "dflash2_tv_loss_alpha", 0.0),
+            tv_loss_type=str(training_cfg.get("dflash2_tv_loss_type") or "e2e_tv"),
+            tv_temperature=self._cfg_float(training_cfg, "dflash2_tv_temperature", 1.0),
+            tv_chunk_size=self._cfg_int(training_cfg, "dflash2_tv_chunk_size", 1024),
+            distribution_loss_impl=str(
+                training_cfg.get("dflash2_distribution_loss_impl") or "auto"
+            ),
+            per_position_loss_weight=str(
+                training_cfg.get("dflash2_per_position_loss_weight")
+                or "fixed_exp_decay"
+            ),
+            dpace_alpha=self._cfg_float(training_cfg, "dflash2_dpace_alpha", 0.5),
+            vat_config=training_cfg.get("vat") or {},
+            selector_loss_weight=self._cfg_float(
+                training_cfg,
+                "dflash2_selector_loss_weight",
+                1.0,
+            ),
+            selector_loss_type=str(
+                training_cfg.get("dflash2_selector_loss_type") or "ce"
+            ),
+            selector_tv_temperature=(
+                float(selector_tv_temp_cfg)
+                if selector_tv_temp_cfg is not None
+                else None
             ),
         )
         if training_model.selector_loss_weight <= 0 and (
-            (training_cfg.get("feature_store") or {}).get("type")
+            training_model.tv_loss_alpha > 0
+            or (training_cfg.get("feature_store") or {}).get("type")
             in {"ray_reference", "tq"}
         ):
             # Standalone DDP expects every trainable parameter to enter backward.

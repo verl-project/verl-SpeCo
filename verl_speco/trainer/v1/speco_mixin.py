@@ -2813,9 +2813,10 @@ class SpecoV1Mixin(V1BubbleMixin):
         control[OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY] = torch.arange(
             len(data_proto), device=control["input_ids"].device
         )
+        collect_plan["target_layer_ids"] = self._speco_oldlogprob_aux_layer_ids()
         assign_oldlogprob_aux_layers(
             control,
-            self._speco_oldlogprob_aux_layer_ids(),
+            collect_plan["target_layer_ids"],
             self.config.actor_rollout_ref.rollout.get("drafter", {}),
         )
         tu.assign_non_tensor_data(

@@ -1795,7 +1795,13 @@ class DrafterScheduler:
                 "Bubble writer group cannot match the Sync effective batch: non-divisible group sizes"
             )
         replica_ratio = max(sync_size // group_size, 1)
-        return max(int(config.gradient_accumulation_steps), 1) * replica_ratio
+        effective = max(int(config.gradient_accumulation_steps), 1) * replica_ratio
+        if effective > 1 and getattr(config, "mixed_tv", False):
+            raise ValueError(
+                f"BubbleTime mixed TV requires one effective accumulation step, got {effective} "
+                f"(gradient_accumulation_steps={config.gradient_accumulation_steps}, replica_ratio={replica_ratio})"
+            )
+        return effective
 
     def bind_worker_executor(self, worker_executor: DrafterWorkerExecutor) -> None:
         """Bind the worker execution port used by all execution strategies."""

@@ -865,7 +865,94 @@ Consumer prefetch and document-aware packing. On file-backed Ray references,
 `REFERENCE_OWNED_WINDOWS=true` enables per-anchor window reads with separate
 normalization for CE and selector loss.
 For a fresh hidden capture against the DFlash2 service above, set
-`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh`.
+`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh` for
+the default CE recipe. Enable `INCLUDE_FINAL_HIDDEN=true` for TV supervision.
+
+#### Opt-in DFlash and DFlash2 TV training
+
+Use the following overrides under `actor_rollout_ref.rollout.drafter.training`
+for CE plus Bebop multi-step TV on DFlash2.
+
+```yaml
+dflash2_ce_loss_alpha: 0.5
+dflash2_tv_loss_alpha: 1.0
+dflash2_tv_loss_type: e2e_tv
+gradient_accumulation_steps: 1
+```
+
+Use the `dflash_` prefix for DFlash. Choose `tv` for per-position total
+variation. DFlash2 also supports `dflash2_selector_loss_type=tv` on its top-k
+candidates. These objectives require `dflash_aux_plus_last` features. For TQ,
+use the packaged training defaults or explicit scalar command-line overrides.
+The DFlash TQ launcher accepts the default config name `draft_trainer`.
+It rejects custom config paths or names, search paths, parent mapping overrides
+and deletion of capture or accumulation settings before capture. DFlash2
+does not support Draft-OPD. Neither backbone nor selector TV can be combined
+with Draft-OPD. CE retains its unit denominator floor even with TV enabled.
+In mixed TV batches, VAT, LK and selector terms use separate global masses.
+With DFlash2 backbone CE and TV both disabled, selector CE uses the global
+weight of covered rows. Standalone TQ and Ray reference jobs reject selector
+CE as the sole objective before training. An entire batch can miss the top-k,
+while the scheduler requires an optimizer update for every consumed batch.
+Adding LK or VAT to that selector CE recipe requires non-split batches.
+DFlash2 training requires at least one active objective. VAT supplies
+supervision when at least one of `vat.kd_weight`, `vat.accept_head_weight`
+or `vat.self_cov_weight` is positive. A null KD weight defaults to 1 for
+DFlash2. With all three weights zero, VAT only changes position weights.
+Each objective is normalized across ranks per microbatch before accumulating these mixed
+non-TV batches. With backbone
+CE enabled and TV disabled, selector CE retains the legacy CE-based outer
+weighting and accumulation behavior.
+
+A missing or null `dflash2_selector_loss_weight` uses 1.0 regardless of the
+checkpoint. Set it explicitly to 0 to disable selector supervision.
+Selector inputs are detached from the backbone. Enabled selector TV requires
+at least two candidates after limiting the loaded selector's top-k to the
+available vocabulary. When selector TV is the only active loss (CE, backbone
+TV, LK and all VAT supervision off), only selector parameters are trainable.
+VAT position weighting alone does not count as supervision. For older
+selector-TV-only runs, start from full model weights with a fresh optimizer
+because the trainable parameter set has changed. Selector CE retains its
+previous behavior, including possible backbone updates from weight decay
+or momentum when backbone gradients are zero.
+
+DFlash2 always synchronizes the full target vocabulary, even if an older DFlash
+recipe specifies restricted CE. DFlash with restricted CE also synchronizes
+the full head when training requires the final hidden state. For DFlash2
+and for DFlash objectives requiring the final hidden state, disable SGLang
+engine collection and use
+`collect_hidden_states_from_old_logprob=true` instead.
+
+SFT synchronizes one target head before the forward pass. DFlash and
+DFlash2 TV, including selector TV, use only that step's hidden states even
+when `allow_cross_step_hidden=true`. An older sample would need its own head.
+Set `training.scheduler.execution.strategy=sync` for SFT TV. Its synchronous
+plans cannot reserve samples on a `rollout_idle_worker`.
+For TV old-logprob capture, `model_path` selects the input checkpoint.
+When layer IDs are absent, the input projection width determines how many
+target layers to capture. The save directory does not supply layer settings.
+
+For V1 online TV training with old-logprob capture and synchronous drafter
+execution, set `trainer.v1.<mode>.parameter_sync_step=1` for the active
+trainer mode (`sync`, `colocate_async` or `separate_async`). Multiple actor
+updates within one global step can change the target head after capture,
+even with the data buffer disabled. This also applies to selector TV.
+
+The original Ascend experiments used `gradient_accumulation_steps=1`.
+Standalone, SFT and synchronous PPO/V1 require this setting for all TV
+recipes because they perform one update per batch. BubbleTime can accumulate
+pure backbone TV with CE and LK weights set to zero, VAT disabled and
+`dflash2_selector_loss_weight=0` for DFlash2. Mixed TV objectives require
+one effective step even after BubbleTime replica scaling because token,
+valid-prefix block and selector weights can have different denominators.
+The default DFlash2 CE selector counts as a second objective.
+Internal reference-window
+splits use precomputed scales for the whole window. DFlash2 split windows
+require deterministic full-vocabulary training with fixed exponential decay
+and do not support LK, VAT, DPaCE or Draft-OPD.
+
+`tv_e2e_accept_len` measures expected accepted draft tokens and excludes
+the guaranteed target token.
 
 Standalone input also accepts JSON arrays of records in `.json` files
 (case-insensitive), including ShareGPT rows
