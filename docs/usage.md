@@ -600,6 +600,15 @@ actor_rollout_ref.rollout.drafter.model_path=/path/to/drafter
 actor_rollout_ref.rollout.drafter.speculative_algorithm=EAGLE3
 ```
 
+EAGLE3 TTT loss defaults match DeepSpec/SpecForge:
+`actor_rollout_ref.rollout.drafter.training.eagle3_step_loss_decay=0.8`
+weights each prediction depth geometrically, and
+`actor_rollout_ref.rollout.drafter.training.eagle3_loss_normalization=local_mean`
+divides each depth by its per-sample sequence length so samples and ranks are
+weighted equally. Set `eagle3_loss_normalization=valid_token_mean` to restore
+the legacy global valid-token mean. Standalone resume recipes record both
+fields and reject a change on resume.
+
 ### DSpark response-window sampling
 
 Set `actor_rollout_ref.rollout.drafter.training.dspark_response_window_sampling=true`

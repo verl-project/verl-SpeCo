@@ -183,8 +183,10 @@ def _prepare_standalone_cpu_batch(
             )
             final = int(feature_contract.hidden_states_layout.endswith("_plus_last"))
             scalar_bytes = 28 + (8 if packing else 12 if algorithm != "EAGLE3" else 0)
+            sample_lengths_bytes = 16 * len(tags) if algorithm == "EAGLE3" else 0
             output_bytes = (
                 2 * math.prod(plan[2]) * (scalar_bytes + 2 * width * (aux + final))
+                + sample_lengths_bytes
             )
             if output_bytes > max_output_bytes:
                 raise ValueError(
@@ -204,8 +206,12 @@ def _prepare_standalone_cpu_batch(
             else list(map(prepare, tags))
         )
         if algorithm == "EAGLE3":
-            batch = _concatenate(chunks)
-            batch["attention_mask"] = torch.ones_like(batch["input_ids"])
+            batch = _pad(chunks)
+            batch["sample_lengths"] = torch.tensor(
+                [chunk["input_ids"].numel() for chunk in chunks],
+                dtype=torch.long,
+                device=chunks[0]["input_ids"].device,
+            )
         elif packing:
             batch = _pack(chunks, block_size, max_packed_len)
         else:
@@ -324,10 +330,7 @@ def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_wi
     placements = []
     row_sizes = [0]
     for index, length in enumerate(lengths):
-        if algorithm == "EAGLE3":
-            placements.append((0, row_sizes[0], length, index))
-            row_sizes[0] += length
-        elif not packing:
+        if not packing:
             placements.append((index, 0, length, 0))
         else:
             padded = length + (-length) % block_size
@@ -342,11 +345,7 @@ def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_wi
             placements.append((row, row_sizes[row], padded, document))
             row_sizes[row] += padded
     shape = (
-        (1, sum(lengths))
-        if algorithm == "EAGLE3"
-        else (len(row_sizes), max(row_sizes))
-        if packing
-        else (len(lengths), max(lengths))
+        (len(row_sizes), max(row_sizes)) if packing else (len(lengths), max(lengths))
     )
     return lengths, placements, shape
 
@@ -888,7 +887,13 @@ def _stream_batch(tags, prepare, *, algorithm, packing, plan):
             batch["document_ids"][row, offset : offset + length] = document
         batch["attention_mask"][row, offset : offset + padded] = 1
         del chunk
-    if algorithm != "EAGLE3" and not packing:
+    if algorithm == "EAGLE3":
+        batch["sample_lengths"] = torch.tensor(
+            lengths,
+            dtype=torch.long,
+            device=batch["input_ids"].device,
+        )
+    elif not packing:
         batch["label_ids"] = batch["input_ids"].clone()
         batch["label_mask"] = batch["loss_mask"].clone()
     return batch, sum(lengths), supervised
@@ -1085,6 +1090,11 @@ def _concatenate(chunks: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tenso
     for chunk in chunks:
         _copy_chunk(batch, chunk, 0, offset)
         offset += chunk["input_ids"].numel()
+    batch["sample_lengths"] = torch.tensor(
+        [chunk["input_ids"].numel() for chunk in chunks],
+        dtype=torch.long,
+        device=chunks[0]["input_ids"].device,
+    )
     return batch
 
 

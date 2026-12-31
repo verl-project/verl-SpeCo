@@ -75,6 +75,9 @@ actor_rollout_ref:
       enable_drafter_training: true
       training:
         mode: offline
+        # EAGLE3 TTT loss defaults; shared with speco_base.yaml.
+        eagle3_step_loss_decay: 0.8
+        eagle3_loss_normalization: local_mean
         # Retain prompt context in standalone DFlash/DSpark feature samples.
         # Explicit feature/sequence/training-window limits still apply.
         preserve_prompt_hidden_states: true

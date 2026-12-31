@@ -761,6 +761,40 @@ def _configure_eagle3_norm(config, training, *, from_checkpoint=True) -> None:
         nested.norm_before_fc = before_fc
 
 
+def _validate_eagle3_loss_settings(training) -> tuple[float, str]:
+    raw_decay = training.get("eagle3_step_loss_decay", 0.8)
+    if isinstance(raw_decay, bool):
+        raise ValueError(
+            "eagle3_step_loss_decay must be a finite positive number, "
+            f"got {raw_decay!r}"
+        )
+    try:
+        step_loss_decay = float(raw_decay)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "eagle3_step_loss_decay must be a finite positive number, "
+            f"got {raw_decay!r}"
+        ) from exc
+    if not math.isfinite(step_loss_decay) or step_loss_decay <= 0.0:
+        raise ValueError(
+            "eagle3_step_loss_decay must be a finite positive number, "
+            f"got {raw_decay!r}"
+        )
+    raw_normalization = training.get("eagle3_loss_normalization", "local_mean")
+    if not isinstance(raw_normalization, str):
+        raise ValueError(
+            "eagle3_loss_normalization must be 'local_mean' or "
+            f"'valid_token_mean', got {raw_normalization!r}"
+        )
+    normalization = raw_normalization.strip().lower()
+    if normalization not in {"local_mean", "valid_token_mean"}:
+        raise ValueError(
+            "eagle3_loss_normalization must be 'local_mean' or "
+            f"'valid_token_mean', got {raw_normalization!r}"
+        )
+    return step_loss_decay, normalization
+
+
 class Eagle3TrainerBackend:
     # Attention and the per-depth label shift both need the complete sequence.
     supports_ulysses_sp = False
@@ -819,6 +853,7 @@ class Eagle3TrainerBackend:
             f"Initializing Eagle3 model with type: {getattr(self.target_model_config, 'model_type', None)}"
         )
         training_cfg = self.config.rollout.drafter.training
+        _validate_eagle3_loss_settings(training_cfg)
         attention_backend = validate_eagle3_attention_backend_ttt(
             training_cfg.get("eagle3_attention_backend"),
             eagle_ttt_length(training_cfg.get("ttt_length", 1)),
@@ -1249,10 +1284,193 @@ class Eagle3TrainerBackend:
             )
         )
         training_cfg = self.config.rollout.drafter.training
+        raw_step_loss_decay = training_cfg.get("eagle3_step_loss_decay", 0.8)
+        if isinstance(raw_step_loss_decay, bool):
+            raise ValueError(
+                "eagle3_step_loss_decay must be a finite positive number, "
+                f"got {raw_step_loss_decay!r}"
+            )
+        try:
+            step_loss_decay = float(raw_step_loss_decay)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "eagle3_step_loss_decay must be a finite positive number, "
+                f"got {raw_step_loss_decay!r}"
+            ) from exc
+        if not math.isfinite(step_loss_decay) or step_loss_decay <= 0.0:
+            raise ValueError(
+                "eagle3_step_loss_decay must be a finite positive number, "
+                f"got {raw_step_loss_decay!r}"
+            )
+        raw_loss_normalization = training_cfg.get(
+            "eagle3_loss_normalization", "local_mean"
+        )
+        if not isinstance(raw_loss_normalization, str):
+            raise ValueError(
+                "eagle3_loss_normalization must be 'local_mean' or "
+                f"'valid_token_mean', got {raw_loss_normalization!r}"
+            )
+        loss_normalization = raw_loss_normalization.strip().lower()
+        if loss_normalization not in {"local_mean", "valid_token_mean"}:
+            raise ValueError(
+                "eagle3_loss_normalization must be 'local_mean' or "
+                f"'valid_token_mean', got {raw_loss_normalization!r}"
+            )
         ttt_length = eagle_ttt_length(training_cfg.get("ttt_length", 1))
         validate_eagle3_attention_backend_ttt(
             training_cfg.get("eagle3_attention_backend"), ttt_length
         )
+        local_mean_position_scale = None
+        local_mean_sample_count = None
+        local_mean_scalar_scale = None
+        local_mean_step_slices = None
+        local_mean_input_shape = None
+        if loss_normalization == "local_mean":
+            if input_ids.dim() != 2:
+                raise ValueError("EAGLE3 input_ids must have shape [batch, sequence]")
+            batch_size = int(input_ids.shape[0])
+            input_seq_length = int(input_ids.shape[1])
+            total_positions = batch_size * input_seq_length
+            if total_positions <= 0:
+                raise ValueError("EAGLE3 local_mean requires a non-empty sequence")
+            local_mean_input_shape = (batch_size, input_seq_length)
+            sample_lengths = batch.get("sample_lengths")
+            if sample_lengths is None:
+                sample_lengths = batch.get("lengths")
+            document_ids = batch.get("document_ids")
+            if sample_lengths is not None:
+                if not torch.is_tensor(sample_lengths):
+                    raise ValueError("EAGLE3 sample_lengths must be a tensor")
+                if sample_lengths.ndim != 1:
+                    raise ValueError("EAGLE3 sample_lengths must be 1D")
+                if (
+                    sample_lengths.dtype == torch.bool
+                    or sample_lengths.is_floating_point()
+                    or sample_lengths.is_complex()
+                ):
+                    raise ValueError("EAGLE3 sample_lengths must have an integer dtype")
+                # Prepared EAGLE3 batches keep this metadata on CPU. For direct
+                # callers passing a device tensor, copy it once before forward.
+                host_lengths = sample_lengths.detach().to(
+                    device="cpu", dtype=torch.long
+                )
+                lengths = [int(length) for length in host_lengths.tolist()]
+                if not lengths or any(length <= 0 for length in lengths):
+                    raise ValueError(
+                        "EAGLE3 sample_lengths must contain positive lengths"
+                    )
+                if len(lengths) == batch_size:
+                    if any(length > input_seq_length for length in lengths):
+                        raise ValueError(
+                            "EAGLE3 sample_lengths exceed the sequence length"
+                        )
+                    if (
+                        loss_mask.device.type == "cpu"
+                        and loss_mask.dim() == 2
+                        and tuple(loss_mask.shape) == (batch_size, input_seq_length)
+                    ):
+                        for row, length in enumerate(lengths):
+                            if length < input_seq_length and bool(
+                                (loss_mask[row, length:] > 0).any()
+                            ):
+                                raise ValueError(
+                                    "EAGLE3 sample_lengths truncate supervised positions"
+                                )
+                    if all(length == input_seq_length for length in lengths):
+                        local_mean_scalar_scale = 1.0 / float(input_seq_length)
+                    else:
+                        local_mean_step_slices = [
+                            (row, 0, length) for row, length in enumerate(lengths)
+                        ]
+                    local_mean_sample_count = torch.tensor(
+                        float(batch_size),
+                        device=input_ids.device,
+                        dtype=torch.float32,
+                    )
+                else:
+                    if batch_size != 1:
+                        raise ValueError(
+                            "EAGLE3 packed sample_lengths require batch size 1 "
+                            "or one length per row"
+                        )
+                    if sum(lengths) != total_positions:
+                        raise ValueError(
+                            "EAGLE3 sample_lengths must sum to the sequence length"
+                        )
+                    slices = []
+                    offset = 0
+                    for length in lengths:
+                        slices.append((0, offset, offset + length))
+                        offset += length
+                    local_mean_step_slices = slices
+                    local_mean_sample_count = torch.tensor(
+                        float(len(lengths)),
+                        device=input_ids.device,
+                        dtype=torch.float32,
+                    )
+            elif document_ids is not None:
+                if (
+                    not torch.is_tensor(document_ids)
+                    or document_ids.ndim != 2
+                    or tuple(document_ids.shape) != (batch_size, input_seq_length)
+                ):
+                    raise ValueError(
+                        "EAGLE3 document_ids must have shape [batch, sequence]"
+                    )
+                if (
+                    document_ids.dtype == torch.bool
+                    or document_ids.is_floating_point()
+                    or document_ids.is_complex()
+                ):
+                    raise ValueError("EAGLE3 document_ids must have an integer dtype")
+                flat_document_ids = document_ids.to(input_ids.device).reshape(-1)
+                valid_document = flat_document_ids >= 0
+                row_ids = (
+                    torch.arange(batch_size, device=input_ids.device, dtype=torch.long)
+                    .unsqueeze(1)
+                    .expand(batch_size, input_seq_length)
+                    .reshape(-1)
+                )
+                valid_pairs = torch.stack(
+                    (row_ids[valid_document], flat_document_ids[valid_document]),
+                    dim=1,
+                )
+                unique_keys, inverse = torch.unique(
+                    valid_pairs, dim=0, sorted=True, return_inverse=True
+                )
+                if unique_keys.size(0) == 0:
+                    raise ValueError(
+                        "EAGLE3 document_ids must contain a non-negative document"
+                    )
+                document_lengths = torch.zeros(
+                    unique_keys.size(0),
+                    device=input_ids.device,
+                    dtype=torch.float32,
+                )
+                document_lengths.index_add_(
+                    0,
+                    inverse,
+                    torch.ones_like(inverse, dtype=torch.float32),
+                )
+                position_scale = torch.zeros(
+                    total_positions, device=input_ids.device, dtype=torch.float32
+                )
+                position_scale[valid_document] = document_lengths[inverse].reciprocal()
+                local_mean_position_scale = position_scale.reshape(
+                    batch_size, input_seq_length
+                )
+                local_mean_sample_count = torch.tensor(
+                    float(unique_keys.size(0)),
+                    device=input_ids.device,
+                    dtype=torch.float32,
+                )
+            else:
+                local_mean_scalar_scale = 1.0 / float(input_seq_length)
+                local_mean_sample_count = torch.tensor(
+                    float(batch_size),
+                    device=input_ids.device,
+                    dtype=torch.float32,
+                )
         diagnostics_enabled = logger.isEnabledFor(logging.DEBUG)
         draft_model = model.module if hasattr(model, "module") else model
 
@@ -1275,17 +1493,29 @@ class Eagle3TrainerBackend:
 
         if use_logits:
             target_topk_logprobs = batch["target_logprobs"]
+            if target_topk_logprobs.dim() == 4:
+                target_topk_rows = target_topk_logprobs.reshape(
+                    -1, target_topk_logprobs.size(-2), target_topk_logprobs.size(-1)
+                )
+            else:
+                target_topk_rows = target_topk_logprobs.squeeze(0)
             _log_topk_draft_vocab_coverage(
-                target_topk_logprobs.squeeze(0),
+                target_topk_rows,
                 draft_model.t2d,
-                loss_mask.squeeze(0),
+                loss_mask.reshape(-1),
             )
-            coverage_mask = _build_topk_draft_vocab_coverage_mask(
-                target_topk_logprobs.squeeze(0),
+            coverage_mask_rows = _build_topk_draft_vocab_coverage_mask(
+                target_topk_rows,
                 draft_model.t2d,
                 min_hit_mass_ratio=logits_coverage_mask_min_ratio,
                 require_top1=logits_coverage_mask_require_top1,
             )
+            coverage_mask = None
+            if (
+                coverage_mask_rows is not None
+                and coverage_mask_rows.numel() == loss_mask.numel()
+            ):
+                coverage_mask = coverage_mask_rows.reshape(loss_mask.shape)
             loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
             target_topk_logprobs_for_loss = target_topk_logprobs
         else:
@@ -1318,6 +1548,22 @@ class Eagle3TrainerBackend:
         target_device = all_step_logits[0].device
         if loss_mask.device != target_device:
             loss_mask = loss_mask.to(target_device)
+        if loss_normalization == "local_mean":
+            assert local_mean_sample_count is not None
+            assert local_mean_input_shape is not None
+            if (int(all_step_logits[0].shape[0]), int(seq_length)) != (
+                local_mean_input_shape
+            ):
+                raise ValueError(
+                    "EAGLE3 local_mean metadata shape does not match logits"
+                )
+            if local_mean_sample_count.device != target_device:
+                local_mean_sample_count = local_mean_sample_count.to(target_device)
+            if (
+                local_mean_position_scale is not None
+                and local_mean_position_scale.device != target_device
+            ):
+                local_mean_position_scale = local_mean_position_scale.to(target_device)
         # TTT step ``idx`` supervises x[p + idx + 2]; the shifted batch stores
         # x[p + 1] at input row p, so label_source[j] = input_ids[j + 1].
         # The label mapping is diagnostics-only; keep the hot path free of the
@@ -1399,6 +1645,9 @@ class Eagle3TrainerBackend:
         total_local_tokens = torch.tensor(
             0.0, device=input_ids.device, dtype=torch.float32
         )
+        total_valid_tokens = torch.tensor(
+            0.0, device=input_ids.device, dtype=torch.float32
+        )
         quality_top1_correct = torch.tensor(
             0.0, device=input_ids.device, dtype=torch.float32
         )
@@ -1413,12 +1662,21 @@ class Eagle3TrainerBackend:
             or lk_loss_alpha > 0
         )
         loss_sum_per_position = None
+        local_mean_loss_numerator_per_position = None
+        local_mean_loss_count_per_position = None
         correct_per_position = None
         count_per_position = None
         if collect_diagnostics:
             loss_sum_per_position = torch.zeros(
                 length, device=input_ids.device, dtype=torch.float32
             )
+            if loss_normalization == "local_mean":
+                local_mean_loss_numerator_per_position = torch.zeros(
+                    length, device=input_ids.device, dtype=torch.float32
+                )
+                local_mean_loss_count_per_position = torch.zeros(
+                    length, device=input_ids.device, dtype=torch.float32
+                )
             correct_per_position = torch.zeros(
                 length, device=input_ids.device, dtype=torch.float32
             )
@@ -1465,7 +1723,7 @@ class Eagle3TrainerBackend:
         sparse_hit_mass_sum = torch.tensor(
             0.0, device=input_ids.device, dtype=torch.float32
         )
-        gamma = 0.8
+        gamma = step_loss_decay
         # The per-step quality stats below are log-only, and every one of them
         # forces a device sync. Collect them only when the log will be emitted,
         # matching how the EAGLE-1/2 backend gates the same diagnostics.
@@ -1649,10 +1907,42 @@ class Eagle3TrainerBackend:
             step_loss_sum = per_token_ploss.sum()
             if collect_diagnostics:
                 loss_sum_per_position[idx] = step_loss_sum
+            if loss_normalization == "local_mean":
+                if local_mean_step_slices is not None:
+                    step_local_numerator = per_token_ploss.new_zeros(())
+                    for row, start, end in local_mean_step_slices:
+                        step_local_numerator = step_local_numerator + (
+                            per_token_ploss[row, start:end].sum() / float(end - start)
+                        )
+                elif local_mean_position_scale is not None:
+                    step_local_numerator = (
+                        per_token_ploss * local_mean_position_scale
+                    ).sum()
+                else:
+                    assert local_mean_scalar_scale is not None
+                    step_local_numerator = step_loss_sum * local_mean_scalar_scale
+                if collect_diagnostics:
+                    local_mean_loss_numerator_per_position[idx] = (
+                        step_local_numerator.detach()
+                    )
+                    local_mean_loss_count_per_position[idx] = (
+                        local_mean_sample_count.detach()
+                    )
+                total_local_ploss += (gamma**idx) * step_local_numerator
+            else:
+                total_local_ploss += (gamma**idx) * step_loss_sum
+            step_valid_tokens = valid_position.float().sum()
+            total_valid_tokens += step_valid_tokens
+            total_local_tokens += step_valid_tokens
 
-            # Apply EAGLE3 step-wise temporal decay
-            total_local_ploss += (gamma**idx) * step_loss_sum
-            total_local_tokens += valid_position.float().sum()
+        if loss_normalization == "local_mean":
+            # Keep the empty-supervision skip contract of the trainer: a
+            # placeholder padding batch contributes no denominator weight.
+            total_local_tokens = torch.where(
+                total_valid_tokens > 0,
+                local_mean_sample_count,
+                torch.zeros_like(total_valid_tokens),
+            )
 
         if (
             diagnostics_enabled
@@ -1730,10 +2020,24 @@ class Eagle3TrainerBackend:
                 "top5_correct_count": quality_topk_correct.detach(),
                 "quality_token_count": quality_tokens.detach(),
                 "valid_token_count": quality_tokens.detach(),
-                "weighted_token_count": total_local_tokens.detach(),
+                "weighted_token_count": total_valid_tokens.detach(),
+                "weighted_sample_count": total_local_tokens.detach(),
                 "loss_sum_per_position": loss_sum_per_position.detach(),
                 "correct_per_position": correct_per_position.detach(),
                 "count_per_position": count_per_position.detach(),
+                **(
+                    {
+                        "local_mean_loss_numerator_per_position": (
+                            local_mean_loss_numerator_per_position.detach()
+                        ),
+                        "local_mean_loss_count_per_position": (
+                            local_mean_loss_count_per_position.detach()
+                        ),
+                    }
+                    if local_mean_loss_numerator_per_position is not None
+                    and local_mean_loss_count_per_position is not None
+                    else {}
+                ),
                 **lk_metric_sums,
             }
         return result

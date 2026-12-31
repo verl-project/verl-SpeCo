@@ -1661,6 +1661,7 @@ class DrafterBaseTrainer:
         for key in (
             f"{prefix}/valid_token_count",
             f"{prefix}/weighted_token_count",
+            f"{prefix}/weighted_sample_count",
             f"{prefix}/ce_weighted_token_count",
             f"{prefix}/l1_weighted_token_count",
             f"{prefix}/lk_weighted_token_count",
@@ -1740,13 +1741,27 @@ class DrafterBaseTrainer:
         for pos in positions:
             count_key = f"{prefix}/count_per_position/{pos}"
             count = sums.get(count_key, 0.0)
-            if count <= 0:
-                continue
-            metrics[count_key] = count / steps
             loss_sum = sums.get(f"{prefix}/loss_sum_per_position/{pos}", 0.0)
             correct_sum = sums.get(f"{prefix}/correct_per_position/{pos}", 0.0)
-            metrics[f"{prefix}/loss_per_position/{pos}"] = loss_sum / count
-            metrics[f"{prefix}/accuracy_per_position/{pos}"] = correct_sum / count
+            local_mean_numerator_key = (
+                f"{prefix}/local_mean_loss_numerator_per_position/{pos}"
+            )
+            local_mean_count_key = f"{prefix}/local_mean_loss_count_per_position/{pos}"
+            local_mean_count = sums.get(local_mean_count_key, 0.0)
+            has_local_mean_loss = (
+                local_mean_numerator_key in sums and local_mean_count > 0
+            )
+            if count <= 0 and not has_local_mean_loss:
+                continue
+            if count > 0:
+                metrics[count_key] = count / steps
+                metrics[f"{prefix}/accuracy_per_position/{pos}"] = correct_sum / count
+            if has_local_mean_loss:
+                metrics[f"{prefix}/loss_per_position/{pos}"] = (
+                    sums[local_mean_numerator_key] / local_mean_count
+                )
+            else:
+                metrics[f"{prefix}/loss_per_position/{pos}"] = loss_sum / count
         return metrics
 
     def record_training_timing(self, metric_name: str, elapsed_sec: float) -> None:
@@ -1795,6 +1810,7 @@ class DrafterBaseTrainer:
             "quality_token_count": f"{prefix}/quality_token_count",
             "valid_token_count": f"{prefix}/valid_token_count",
             "weighted_token_count": f"{prefix}/weighted_token_count",
+            "weighted_sample_count": f"{prefix}/weighted_sample_count",
             "simulated_accept_length_sum": f"{prefix}/simulated_accept_length_sum",
             "simulated_accept_block_count": f"{prefix}/simulated_accept_block_count",
             "ce_loss_sum": f"{prefix}/ce_loss_sum",
@@ -1848,6 +1864,12 @@ class DrafterBaseTrainer:
             scalar_keys[f"opd/{key}"] = f"{prefix}/opd/{key}"
         vector_keys = {
             "loss_sum_per_position": f"{prefix}/loss_sum_per_position",
+            "local_mean_loss_numerator_per_position": (
+                f"{prefix}/local_mean_loss_numerator_per_position"
+            ),
+            "local_mean_loss_count_per_position": (
+                f"{prefix}/local_mean_loss_count_per_position"
+            ),
             "correct_per_position": f"{prefix}/correct_per_position",
             "count_per_position": f"{prefix}/count_per_position",
         }
@@ -7419,6 +7441,102 @@ class DrafterBaseTrainer:
                     target_last_hidden_states[row_idx, : target_h_chunk.size(0)] = (
                         target_h_chunk
                     )
+        elif self.backend.model_type == "eagle3":
+            # EAGLE3/EAGLE1 concatenating independent samples lets attention and
+            # the TTT cache cross sample boundaries. Pad rows with an explicit
+            # attention mask instead, and keep per-row lengths as host metadata
+            # for local_mean normalization without a per-step device sync.
+            max_train_len = max(chunk.size(0) for chunk in input_id_chunks)
+            batch_rows = len(input_id_chunks)
+            hidden_dim = hidden_state_chunks[0].size(-1)
+            input_ids = torch.zeros(
+                batch_rows,
+                max_train_len,
+                dtype=input_id_chunks[0].dtype,
+                device=dev,
+            )
+            loss_mask = torch.zeros(
+                batch_rows,
+                max_train_len,
+                dtype=loss_mask_chunks[0].dtype,
+                device=dev,
+            )
+            base_h = torch.zeros(
+                batch_rows,
+                max_train_len,
+                hidden_dim,
+                dtype=hidden_state_chunks[0].dtype,
+                device=dev,
+            )
+            position_ids = torch.zeros(
+                batch_rows,
+                max_train_len,
+                dtype=position_id_chunks[0].dtype,
+                device=dev,
+            )
+            attn_mask = torch.zeros_like(input_ids, dtype=torch.long, device=dev)
+            for row_idx, (ids_chunk, mask_chunk, h_chunk, pos_chunk) in enumerate(
+                zip(
+                    input_id_chunks,
+                    loss_mask_chunks,
+                    hidden_state_chunks,
+                    position_id_chunks,
+                    strict=True,
+                )
+            ):
+                row_len = ids_chunk.size(0)
+                input_ids[row_idx, :row_len] = ids_chunk
+                loss_mask[row_idx, :row_len] = mask_chunk
+                base_h[row_idx, :row_len] = h_chunk
+                position_ids[row_idx, :row_len] = pos_chunk
+                attn_mask[row_idx, :row_len] = 1
+            sample_lengths = torch.tensor(
+                [chunk.size(0) for chunk in input_id_chunks],
+                dtype=torch.long,
+                device="cpu",
+            )
+            if use_logits:
+                if not target_logprob_chunks:
+                    return None
+                target_template = target_logprob_chunks[0]
+                target_logprobs = torch.zeros(
+                    (batch_rows, max_train_len, *target_template.shape[1:]),
+                    dtype=target_template.dtype,
+                    device=dev,
+                )
+                if target_template.size(-1) >= 2:
+                    target_logprobs[..., 0] = float("-inf")
+                    target_logprobs[..., 1] = -1
+                for row_idx, chunk in enumerate(target_logprob_chunks):
+                    target_logprobs[row_idx, : chunk.size(0)] = chunk
+            else:
+                if not last_hidden_state_chunks:
+                    return None
+                hidden_template = last_hidden_state_chunks[0]
+                last_hidden_states = torch.zeros(
+                    (
+                        len(last_hidden_state_chunks),
+                        max_train_len,
+                        hidden_template.size(-1),
+                    ),
+                    dtype=hidden_template.dtype,
+                    device=dev,
+                )
+                for row_idx, chunk in enumerate(last_hidden_state_chunks):
+                    last_hidden_states[row_idx, : chunk.size(0)] = chunk
+                target_logz = None
+                if eagle3_exact_lk_enabled:
+                    if len(target_logz_chunks) != len(last_hidden_state_chunks):
+                        return None
+                    target_logz = torch.zeros(
+                        (len(target_logz_chunks), max_train_len),
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                    for row_idx, chunk in enumerate(target_logz_chunks):
+                        target_logz[row_idx, : chunk.size(0)] = chunk.to(
+                            dtype=torch.float32
+                        )
         else:
             input_ids = torch.cat(input_id_chunks, dim=0).unsqueeze(0).contiguous()
             loss_mask = torch.cat(loss_mask_chunks, dim=0).unsqueeze(0).contiguous()
@@ -7428,30 +7546,7 @@ class DrafterBaseTrainer:
                 torch.cat(position_id_chunks, dim=0).unsqueeze(0).contiguous()
             )
 
-        if self.backend.model_type == "eagle3":
-            if use_logits:
-                if not target_logprob_chunks:
-                    return None
-                target_logprobs = (
-                    torch.cat(target_logprob_chunks, dim=0).unsqueeze(0).contiguous()
-                )
-            else:
-                if not last_hidden_state_chunks:
-                    return None
-                last_hidden_states = (
-                    torch.cat(last_hidden_state_chunks, dim=0).unsqueeze(0).contiguous()
-                )
-                target_logz = None
-                if eagle3_exact_lk_enabled:
-                    if len(target_logz_chunks) != len(last_hidden_state_chunks):
-                        return None
-                    target_logz = (
-                        torch.cat(target_logz_chunks, dim=0)
-                        .unsqueeze(0)
-                        .float()
-                        .contiguous()
-                    )
-        elif self.backend.model_type == "peagle":
+        if self.backend.model_type == "peagle":
             if not last_hidden_state_chunks:
                 return None
             last_hidden_states = (
@@ -7472,6 +7567,7 @@ class DrafterBaseTrainer:
             batch["label_ids"] = label_ids
             batch["label_mask"] = label_mask
         if self.backend.model_type == "eagle3":
+            batch["sample_lengths"] = sample_lengths
             if use_logits:
                 batch["target_logprobs"] = target_logprobs
             else:
@@ -7509,6 +7605,7 @@ class DrafterBaseTrainer:
             next_token_ids = batch.get("next_token_ids")
             next_token_loss_mask = batch.get("next_token_loss_mask")
         if self.backend.model_type == "eagle3":
+            eagle3_sample_lengths = batch.get("sample_lengths")
             if use_logits:
                 target_logprobs = batch["target_logprobs"]
             else:
@@ -7624,6 +7721,8 @@ class DrafterBaseTrainer:
             batch["label_mask"] = label_mask
 
         if self.backend.model_type == "eagle3":
+            if eagle3_sample_lengths is not None:
+                batch["sample_lengths"] = eagle3_sample_lengths
             if use_logits:
                 batch["target_logprobs"] = target_logprobs
             else:
@@ -8618,7 +8717,9 @@ class DrafterBaseTrainer:
                 "File batches require standalone offline file-reference training"
             )
         result = {
-            key: value.to(self.runtime_device, non_blocking=True)
+            key: value
+            if key == "sample_lengths"
+            else value.to(self.runtime_device, non_blocking=True)
             if torch.is_tensor(value)
             else value
             for key, value in batch.items()
