@@ -14,7 +14,10 @@
 
 import pytest
 
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    normalize_standalone_layer_ids,
+    resolve_checkpoint_layer_ids,
+)
 
 
 @pytest.mark.parametrize(
@@ -85,4 +88,64 @@ def test_eagle3_keeps_target_vllm_output_ids_at_the_final_layer() -> None:
     with pytest.raises(ValueError, match="<= 36"):
         normalize_standalone_layer_ids(
             "EAGLE3", [1, 37], None, num_hidden_layers=36
+        )
+
+
+@pytest.mark.parametrize(
+    "field", ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids")
+)
+def test_checkpoint_output_aliases_convert_to_decoder_ids(field) -> None:
+    resolved = resolve_checkpoint_layer_ids(
+        {field: [2, 6]}, num_hidden_layers=8
+    )
+
+    assert resolved is not None
+    assert resolved.decoder_ids == (1, 5)
+    assert resolved.output_indexed is True
+
+
+def test_checkpoint_decoder_field_migrates_legacy_output_indices() -> None:
+    resolved = resolve_checkpoint_layer_ids(
+        {"target_layer_ids": [6, 8]}, num_hidden_layers=8
+    )
+
+    assert resolved is not None
+    assert resolved.decoder_ids == (5, 7)
+    assert resolved.legacy_migrated is True
+
+
+def test_checkpoint_nested_child_and_output_alias_precedence() -> None:
+    resolved = resolve_checkpoint_layer_ids(
+        {
+            "target_layer_ids": [1, 5],
+            "aux_hidden_state_layer_ids": [2, 6],
+            "dsv4_dspark_config": {"target_layer_ids": [1, 5]},
+        },
+        num_hidden_layers=8,
+    )
+
+    assert resolved is not None
+    assert resolved.decoder_ids == (1, 5)
+    assert resolved.output_indexed is True
+
+
+def test_checkpoint_top_level_layer_id_conflict_is_rejected() -> None:
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        resolve_checkpoint_layer_ids(
+            {
+                "target_layer_ids": [1, 5],
+                "eagle_aux_hidden_state_layer_ids": [3, 7],
+            },
+            num_hidden_layers=8,
+        )
+
+
+def test_checkpoint_nested_layer_id_conflict_is_rejected() -> None:
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        resolve_checkpoint_layer_ids(
+            {
+                "target_layer_ids": [1, 5],
+                "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+            },
+            num_hidden_layers=8,
         )
