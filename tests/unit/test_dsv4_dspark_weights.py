@@ -224,6 +224,12 @@ def _tiny_dsv4_model():
     return DSV4DSparkDraftModel(config)
 
 
+def test_dsv4_allocates_only_its_own_rotary_buffers():
+    model = _tiny_dsv4_model()
+    assert not hasattr(model, "rotary_emb")
+    assert "freqs_cis" in dict(model.named_buffers())
+
+
 def test_load_released_draft_bf16(tmp_path):
     model = _tiny_dsv4_model()
     released = {
