@@ -331,6 +331,7 @@ def test_driver_negotiates_reference_transport_without_changing_legacy_rpc(
         {"_speco_start_target_lm_head_weight_sync"},
         time=time,
         _get_nested=transport._get_nested,
+        drafter_speculative_algorithm=transport.drafter_speculative_algorithm,
         DrafterExecutionStrategy=DrafterExecutionStrategy,
     )
     driver = cls()

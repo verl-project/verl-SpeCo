@@ -963,6 +963,113 @@ def test_legacy_skip_compat_leaves_v1_config_untouched() -> None:
     assert trainer.config.trainer.v1.trainer_mode == "separate_async"
 
 
+def test_dspine_requires_local_compat_even_when_native_available(monkeypatch) -> None:
+    from verl_speco.integration import native_draft_update, vllm_runtime
+    from verl_speco.integration.rollout_publish import DraftWeightPublishMixin
+
+    monkeypatch.setattr(
+        native_draft_update, "native_draft_update_available", lambda *a, **kw: True
+    )
+    drafter = {"enable": True, "speculative_algorithm": " dspine "}
+    config = {"rollout": {"name": "vllm", "drafter": drafter}}
+    worker = SimpleNamespace(config=config, rollout=SimpleNamespace())
+    attach = DraftWeightPublishMixin._attach_update_draft_weights_to_rollout
+    attach(worker)
+    updater = worker.rollout.update_draft_weights
+    assert updater.__func__ is vllm_runtime.speco_vllm_update_draft_weights
+    worker.rollout = SimpleNamespace(update_draft_weights=updater)
+    with pytest.raises(RuntimeError, match="compatibility updater"):
+        attach(worker)
+    config["speco"] = {"runtime": {"weight_update_mode": "native"}}
+    with pytest.raises(ValueError, match="weight_update_mode=compat"):
+        attach(worker)
+
+
+def test_dspine_records_step_without_retaining_rollback_weights(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from verl_speco.integration import ascend_dspine_update
+
+    trainer = _trainer({"target_lm_head_row_restricted_sync": True}, step=8)
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = " dspine "
+    update = Mock()
+    trainer.actor_rollout_wg = SimpleNamespace(
+        world_size=4, update_draft_weights_async=update
+    )
+    trainer._speco_get_published_drafter_weights = Mock()
+    trainer._speco_activate_drafter_training_model_before_fit()
+    trainer._speco_get_published_drafter_weights.assert_not_called()
+    assert trainer._speco_last_published_drafter_step == 0
+    assert trainer._speco_get_drafter_target_lm_head_row_selection() is None
+
+    publish = Mock()
+    monkeypatch.setattr(ascend_dspine_update, "publish_group", publish)
+    payload = {"weights": "new"}
+    trainer._speco_update_rollout_drafter_weights(
+        payload, global_step=8, asynchronous=False
+    )
+    publish.assert_called_once_with(update, payload, 8, 4)
+    assert trainer._speco_last_published_drafter_step == 8
+    assert trainer._speco_last_published_drafter_payload is None
+
+
+@pytest.mark.parametrize("failure", ["partial", "timeout", "worker"])
+def test_dspine_partial_ack_aborts_without_blind_rollback(monkeypatch, failure) -> None:
+    import sys
+
+    from verl_speco.integration import ascend_dspine_update as update_module
+
+    trainer = _trainer({"publish_interval_steps": 1}, step=8)
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSPINE"
+    trainer.actor_rollout_wg = SimpleNamespace(world_size=2)
+    trainer._speco_last_published_drafter_payload = {"weights": "old"}
+    trainer._speco_last_published_drafter_step = 7
+    calls = []
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(
+        update_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    refs = [object(), object()]
+
+    def update(payload, global_steps=None):
+        calls.append((payload, global_steps))
+        clock.now += 12
+        return refs
+
+    class GetTimeoutError(Exception):
+        pass
+
+    def get(results, *, timeout):
+        assert results is refs and timeout == update_module.PUBLICATION_TIMEOUT_S - 12
+        if failure == "timeout":
+            raise GetTimeoutError("replica 1 did not send its receipt")
+        if failure == "worker":
+            raise RuntimeError("worker load failed")
+        return [{"published": True, "published_version": 8}]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ray",
+        SimpleNamespace(
+            get=get, exceptions=SimpleNamespace(GetTimeoutError=GetTimeoutError)
+        ),
+    )
+    trainer.actor_rollout_wg.update_draft_weights_async = update
+    error, message = {
+        "partial": (RuntimeError, "Incomplete DSpine"),
+        "timeout": (TimeoutError, "group timed out: step=8"),
+        "worker": (RuntimeError, "worker load failed"),
+    }[failure]
+    with pytest.raises(error, match=message):
+        trainer._speco_update_rollout_drafter_weights(
+            {"weights": "new"}, global_step=8, asynchronous=False
+        )
+    assert calls == [({"weights": "new"}, 8)]
+    assert trainer._pending_drafter_publish_refs is None
+    assert trainer._speco_last_published_drafter_step == 7
+    assert trainer._speco_last_published_drafter_payload == {"weights": "old"}
+
+
 def test_sync_publish_failure_restores_last_committed_drafter_payload() -> None:
     trainer = _trainer({"publish_interval_steps": 1}, step=8)
     trainer._speco_last_published_drafter_payload = {"weights": "old"}
@@ -1930,6 +2037,67 @@ def _oldlogprob_batch(response_mask: list[int]) -> SimpleNamespace:
             "response_mask": torch.tensor([response_mask], dtype=torch.long),
         }
     )
+
+
+def test_dspine_oldlogprob_and_actor_snapshot_share_step(tmp_path) -> None:
+    from verl_speco.integration.tensor_wire import encode_cpu_tensors
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer.global_steps = 3
+    drafter = trainer.config.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = " dspine "
+    drafter.model_path = str(tmp_path)
+    ids = [1, 9, 17, 25, 33]
+    (tmp_path / "config.json").write_text(
+        json.dumps({"dflash_config": {"target_layer_ids": ids}})
+    )
+    trainer._speco_target_num_hidden_layers = lambda: 36
+    batch = _oldlogprob_batch([1, 1, 1])
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    captured = []
+
+    def collect(plan, payload):
+        captured.extend(payload.buckets[0])
+        return SimpleNamespace(collected_samples=1)
+
+    trainer._speco_execute_collection = collect
+    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.ones(1, 3, 24)}
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 1
+    sample = captured[0]
+    assert sample["target_layer_ids"] == ids
+    assert sample["hidden_states_layout"] == "dflash_aux_plus_last"
+    assert sample["last_hidden_state_norm"] == "target_final_norm"
+
+    head = torch.ones(8, 4, dtype=torch.bfloat16)
+    received = []
+
+    def export(rows, **kwargs):
+        assert rows is None and kwargs["include_input_embedding"]
+        wire = encode_cpu_tensors({"weight": head, "dspine_input_embedding": -head})
+        return [{"head_wire": wire, "export_strategy": "direct_full"}]
+
+    worker = SimpleNamespace(
+        rank=0,
+        enable_drafter=True,
+        in_drafter_train_group=True,
+        is_drafter_group_leader=False,
+        trainer=SimpleNamespace(
+            sync_target_lm_head_weight=lambda w, **kw: received.append((w, kw))
+        ),
+    )
+    trainer._speco_actor_rollout_method = lambda name: export
+    trainer._speco_build_drafter_target_lm_head_sync_args = lambda payload: (
+        payload, trainer.global_steps, 1
+    )
+    trainer.speco_sync_target_lm_head_weight = lambda payload, global_step: (
+        SpecoWorker.sync_target_lm_head_weight(worker, payload, global_step=global_step)
+    )
+    trainer._speco_sync_target_lm_head_weight()
+    weight, kwargs = received[0]
+    assert kwargs["global_step"] == sample["global_step"] == 3
+    torch.testing.assert_close(weight, head)
+    torch.testing.assert_close(kwargs["input_embedding"], -head)
 
 
 def test_oldlogprob_collect_plan_honors_response_mask_before_window_selection() -> None:

@@ -348,7 +348,9 @@ def _config_betas(config, default: tuple[float, float] = (0.9, 0.95)):
     return betas
 
 
-def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Optimizer:
+def build_drafter_optimizer(
+    drafter_model: Module, drafter_train_config, *, adamw_foreach: bool | None = None
+) -> Optimizer:
     """Build the drafter optimizer based on ``drafter_train_config.optimizer``."""
     optimizer_name = (
         str(drafter_train_config.get("optimizer", "adamw") or "adamw").strip().lower()
@@ -366,6 +368,7 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
             lr=lr,
             betas=betas,
             weight_decay=weight_decay,
+            foreach=adamw_foreach,
         )
 
     if optimizer_name == "muon":

@@ -48,6 +48,7 @@ from verl_speco.integration.opd_cotrain import (
     student_policy_batch_keys,
 )
 from verl_speco.integration.rollout_publish import (
+    drafter_speculative_algorithm,
     resolve_drafter_publish_payload,
     target_lm_head_export_metrics,
 )
@@ -5795,6 +5796,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "prompt_lens": prompt_lens,
             "response_lens": response_lens,
             "hidden_rows": hidden_rows,
+            "dspine_target_layer_ids": (
+                self._speco_oldlogprob_aux_layer_ids()
+                if algorithm == "DSPINE"
+                else None
+            ),
             "prefix_window": prefix_window,
             "owner_count": owner_count,
             "eligible_owner_ranks": eligible_owner_ranks,
@@ -6180,6 +6186,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
+            if collect_plan.get("dspine_target_layer_ids") is not None:
+                # Old-logprob capture appends the actor's final norm output.
+                # Record the actual decoder IDs, not the vLLM capture offsets.
+                sample["last_hidden_state_norm"] = "target_final_norm"
+                sample["target_layer_ids"] = collect_plan["dspine_target_layer_ids"]
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
             if opd_enabled:
@@ -6592,12 +6603,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_cfg = self._speco_drafter_training_config()
         if bool(training_cfg.get("use_logits", False)):
             return None
-        drafter_cfg = self._speco_drafter_config()
-        algorithm = str(
-            _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
-        ).upper()
+        algorithm = drafter_speculative_algorithm(self.config)
         if (
-            algorithm in {"DSPARK", "DFLASH", "LILICORR"}
+            algorithm in {"DSPARK", "DFLASH", "LILICORR", "DSPINE"}
             and resolve_drafter_hidden_states_layout(algorithm, training_cfg)
             == "dflash_aux_plus_last"
         ):
@@ -7194,6 +7202,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
             else None
         )
+        if drafter_speculative_algorithm(self.config) == "DSPINE":
+            if bubble_prefetch or cached_head is not None:
+                raise ValueError("DSpine requires fresh, synchronous actor snapshots")
+            reference_kwargs["include_input_embedding"] = True
         if cached_head is not None:
             if row_indices is not None or async_head_only:
                 raise ValueError(
@@ -7254,6 +7266,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         fetch_elapsed = time.perf_counter() - fetch_started
         payload = self._first_non_null(payloads)
         if payload is None:
+            if reference_kwargs.get("include_input_embedding"):
+                raise RuntimeError(
+                    "DSpine received no actor snapshot for the current capture step"
+                )
             metrics = {
                 "drafter/target_lm_head_synced": 0,
                 "drafter/target_lm_head_selected_rows": selected_rows,
@@ -8098,6 +8114,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         results = self._speco_get_drafter_scheduler().activate_training_workers()
         if getattr(self, "_speco_ci_result", None) is not None:
             self._speco_ci_result.record_workers(results)
+        if drafter_speculative_algorithm(self.config) == "DSPINE":
+            # A partial DSpine commit requires restarting all replicas. There
+            # is no rollback consumer for the initial snapshot.
+            return
         # Keep the initialized drafter payload as rollback revision zero.  The
         # rollout replicas start from this same checkpoint, so it lets a first
         # online publish restore every replica after a partial failure.
@@ -8549,6 +8569,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_update_rollout_drafter_weights(
         self, payload: Any, global_step: object, asynchronous: bool
     ) -> None:
+        if drafter_speculative_algorithm(getattr(self, "config", None)) == "DSPINE":
+            from verl_speco.integration.ascend_dspine_update import publish_group
+
+            if asynchronous:
+                raise RuntimeError("DSpine requires synchronous draft publication.")
+            # The blocking RPC performs an unbounded ray.get inside verl. Get
+            # refs instead, then wait here before allowing the next rollout.
+            # Partial commits require fresh workers, never a blind rollback.
+            publish_group(
+                self._speco_drafter_publish_method("update_draft_weights_async"),
+                payload,
+                global_step,
+                self.actor_rollout_wg.world_size,
+            )
+            self._speco_record_published_drafter_weights(None, global_step)
+            return
         two_phase = bool(
             asynchronous and getattr(self, "_speco_two_phase_publish_active", False)
         )
@@ -9555,7 +9591,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             tu.assign_non_tensor_data(
                 batch_td,
                 OLD_LOGPROB_AUX_LAYER_IDS_KEY,
-                self._speco_oldlogprob_aux_layer_ids(),
+                collect_plan.get("dspine_target_layer_ids")
+                or self._speco_oldlogprob_aux_layer_ids(),
             )
             tu.assign_non_tensor_data(
                 batch_td,

@@ -162,6 +162,7 @@ def test_driver_returns_worker_diagnostics_in_metrics_and_logs(caplog):
         "time": time,
         "logger": logging.getLogger("head-export-test"),
         "_get_nested": rollout_publish._get_nested,
+        "drafter_speculative_algorithm": rollout_publish.drafter_speculative_algorithm,
         "target_lm_head_export_metrics": rollout_publish.target_lm_head_export_metrics,
         "DrafterExecutionStrategy": DrafterExecutionStrategy,
     }

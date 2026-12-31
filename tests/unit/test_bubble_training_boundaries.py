@@ -854,6 +854,59 @@ def test_sync_does_not_enter_idle_control(worker_class):
 
 
 @pytest.mark.parametrize(
+    "failure,successful,local_vote",
+    [
+        (None, 20, True),
+        ("exception", 19, False),
+        ("recorded_error", 20, False),
+        ("skipped", 19, False),
+        ("empty", 0, False),
+        ("peer", 20, True),
+    ],
+)
+def test_sync_dspine_votes_before_snapshot(
+    worker_class, failure, successful, local_vote
+):
+    worker, plan, events = _prepared_worker(worker_class)
+    plan.update(execution_strategy="sync", max_batches=20, publish_after_success=True)
+    trainer = worker.trainer
+    trainer.backend = SimpleNamespace(requires_actor_snapshot=True)
+
+    async def train(step, **bounds):
+        if failure == "empty":
+            return False
+        if trainer.optimizer_steps_total == 20:  # fixture starts at 1
+            if failure == "exception":
+                raise RuntimeError("capture failed")
+            if failure == "recorded_error":
+                trainer.last_training_error = {"message": "capture failed"}
+            if failure == "skipped":
+                return False
+        trainer.optimizer_steps_total += 1
+        return True
+
+    def vote(local):
+        events.append(("vote", local))
+        return local and failure != "peer"
+
+    trainer.training_step = train
+    trainer._sync_batch_readiness = vote
+    trainer.prepare_model_state_dict_for_publish = lambda step: (
+        events.append(("snapshot", step)) or True
+    )
+    result = asyncio.run(worker.train_drafter(plan))
+    assert result["successful_steps"] == successful
+    assert result["trained"] is (failure is None)
+    assert result["publish_snapshot_cached"] == int(failure is None)
+    assert events == [("vote", local_vote)] + (
+        [("snapshot", 10)] if failure is None else []
+    )
+    if failure:
+        assert result["reason"] == "dspine_round_incomplete"
+        assert worker.last_trained_step is None
+
+
+@pytest.mark.parametrize(
     "reason", ["quota_topup_training_ready", "quota_forced_completion_ready"]
 )
 def test_topup_keeps_original_accumulation_path(worker_class, reason):

@@ -935,6 +935,7 @@ class DrafterBaseTrainer:
         self.lr_scheduler: Any = None
         self.drafter_train_config = None
         self._pending_target_lm_head_weight: Any = None
+        self._pending_dspine_input_embedding: torch.Tensor | None = None
         self._pending_target_lm_head_row_indices: Any = None
         self._pending_target_lm_head_source_vocab_size: int | None = None
         self._pending_target_lm_head_chunked_apply = False
@@ -1042,7 +1043,8 @@ class DrafterBaseTrainer:
         return local_tensor if torch.is_tensor(local_tensor) else tensor
 
     def _use_flattened_drafter_fsdp_mesh(self) -> bool:
-        return (
+        # All ranks that share a shard group must participate in checkpointing.
+        return getattr(self.backend, "requires_actor_snapshot", False) or (
             device_name == "npu"
             and self._drafter_strategy() == "veomni"
             and getattr(self.backend, "model_type", None) == "dspark"
@@ -1345,6 +1347,8 @@ class DrafterBaseTrainer:
 
     def _resolve_drafter_fsdp_device_mesh(self):
         mesh = self.training_device_mesh
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            return self.backend.shard_mesh(mesh, self._drafter_strategy())
         if mesh is None:
             return None
         if self._use_flattened_drafter_fsdp_mesh():
@@ -1598,6 +1602,10 @@ class DrafterBaseTrainer:
         eval_tokens = sums.get(f"{prefix}/eval_token_count", 0.0)
         if eval_tokens > 0:
             metrics[f"{prefix}/accuracy"] = correct / eval_tokens
+            if prefix == "dspine" and "dspine/candidate_coverage_count" in sums:
+                metrics["dspine/candidate_coverage"] = (
+                    sums["dspine/candidate_coverage_count"] / eval_tokens
+                )
         scored_blocks = sums.get(f"{prefix}/scored_block_count", 0.0)
         if scored_blocks > 0:
             # Same convention as the rollout-side drafter/spec_decode/
@@ -1840,6 +1848,7 @@ class DrafterBaseTrainer:
             "lilicorr_supervised_token_count": f"{prefix}/lilicorr_supervised_token_count",
         }
         if prefix == "dspine":
+            scalar_keys["candidate_coverage_count"] = "dspine/candidate_coverage_count"
             for term in ("base", "alignment", "refinement"):
                 scalar_keys[f"{term}_contribution"] = f"{prefix}/{term}_contribution"
         for key in (*_VAT_METRIC_KEYS, "batch_count"):
@@ -1871,11 +1880,14 @@ class DrafterBaseTrainer:
 
     def _accumulate_training_diagnostics(
         self, keys: list[str], values: list[float]
-    ) -> None:
+    ) -> dict[str, Any]:
         for key, value in zip(keys, values, strict=True):
             self._training_metric_sums[key] = self._training_metric_sums.get(
                 key, 0.0
             ) + float(value)
+        self._training_metric_steps += 1
+        self._last_step_metrics = self._summarize_step_metrics(keys, values)
+        return self._last_step_metrics
 
     def _summarize_step_metrics(
         self, keys: list[str], values: list[float]
@@ -1946,17 +1958,19 @@ class DrafterBaseTrainer:
         self._last_step_metrics = {}
         if not isinstance(loss_dict.get("diagnostics"), dict):
             return {}
-        self._training_metric_steps += 1
         keys, values = self._pack_training_diagnostics(loss_dict)
         if values is None:
+            self._training_metric_steps += 1
             return {}
         reduced = self._reduce_training_metric(values).cpu().tolist()
-        self._accumulate_training_diagnostics(keys, reduced)
-        self._last_step_metrics = self._summarize_step_metrics(keys, reduced)
-        return self._last_step_metrics
+        return self._accumulate_training_diagnostics(keys, reduced)
 
     def _reduce_standalone_step_statistics(
-        self, loss_dict: dict[str, Any], *, check_grad_graph: bool = False
+        self,
+        loss_dict: dict[str, Any],
+        *,
+        check_grad_graph: bool = False,
+        pending_diagnostics: dict[str, float] | None = None,
     ):
         loss_values = [
             loss_dict[name].detach()
@@ -1982,7 +1996,8 @@ class DrafterBaseTrainer:
             or diagnostics.device != loss_values.device
         ):
             # Preserve the previous precision and behavior for uncommon dtypes.
-            self._record_dflash_training_metrics(loss_dict)
+            if pending_diagnostics is None:
+                self._record_dflash_training_metrics(loss_dict)
             if not check_grad_graph:
                 return self._reduce_loss_metrics(*loss_values.unbind())
             reduced, world_size = self._reduce_loss_statistics(loss_values)
@@ -1990,12 +2005,11 @@ class DrafterBaseTrainer:
             reduced, world_size = self._reduce_loss_statistics(
                 torch.cat([loss_values, diagnostics])
             )
-            self._training_metric_steps += 1
             diagnostic_values = reduced[len(loss_values) :].cpu().tolist()
-            self._accumulate_training_diagnostics(keys, diagnostic_values)
-            self._last_step_metrics = self._summarize_step_metrics(
-                keys, diagnostic_values
-            )
+            if pending_diagnostics is not None:
+                pending_diagnostics.update(zip(keys, diagnostic_values, strict=True))
+            else:
+                self._accumulate_training_diagnostics(keys, diagnostic_values)
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(reduced[3].item())
         return reduced[0], reduced[1], reduced[2], world_size
@@ -2099,6 +2113,7 @@ class DrafterBaseTrainer:
                 "dsv4_dspark",
                 "domino",
                 "lilicorr",
+                "dspine",
             }
             and torch.is_tensor(pending_target_weight)
             and pending_target_weight.dim() == 2
@@ -2172,6 +2187,9 @@ class DrafterBaseTrainer:
         finally:
             if use_skip_loading:
                 delattr(self.backend, "_skip_weight_loading")
+
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            self.backend.check_full_draft(raw_model.draft_model)
 
         # FSDP2 loads the full state through fsdp2_load_full_state_dict(), which
         # places only rank 0 on the accelerator during the broadcast. Moving the
@@ -2250,6 +2268,8 @@ class DrafterBaseTrainer:
                     raw_model, full_state, self.fsdp_device_mesh, None
                 )
                 del full_state
+                if getattr(self.backend, "requires_actor_snapshot", False):
+                    self.backend.check_shards(raw_model, self.fsdp_device_mesh)
             self.model = raw_model
         elif (
             self.training_process_group is not None
@@ -2830,11 +2850,10 @@ class DrafterBaseTrainer:
         return result
 
     def _get_full_export_state_dict(self) -> dict[str, torch.Tensor]:
-        """Get a complete CPU state dict for offline drafter export.
+        """Get a complete CPU state dict for export or full DSpine publication.
 
         Unlike `_get_trainable_state_dict`, this keeps frozen parameters and
-        persistent buffers such as vocab mappings. It is intentionally not used
-        by hot publish.
+        persistent buffers such as vocab mappings.
         """
         full_state_dict = self._get_full_model_state_dict()
         if not full_state_dict:
@@ -3876,12 +3895,27 @@ class DrafterBaseTrainer:
         protected_target_versions: tuple[int, ...] | None = None,
         shared_snapshot: bool = False,
         source_target_version: int | None = None,
+        input_embedding: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Update the frozen target lm_head used by last-hidden drafter training."""
         if weight is None or not torch.is_tensor(weight):
             return {"accepted": False, "applied": False, "reason": "missing_weight"}
 
         versioned_rollout = getattr(self, "_rollout_versioned_heads", False)
+        if getattr(getattr(self, "backend", None), "requires_actor_snapshot", False):
+            self._pending_dspine_input_embedding = self.backend.stage_embedding(
+                weight,
+                input_embedding,
+                target_head=self._target_lm_head_module(),
+                global_step=global_step,
+                row_indices=row_indices,
+                source_vocab_size=source_vocab_size,
+                synchronous=not (
+                    versioned_rollout or getattr(self, "_bubble_time_enabled", False)
+                ),
+            )
+            # Invalidate the old pair until the new head has actually been applied.
+            self.backend.actor_input_embedding = None
         if versioned_rollout and global_step is not None:
             existing = self._target_lm_head_snapshots.get(int(global_step))
             if (
@@ -4120,6 +4154,9 @@ class DrafterBaseTrainer:
 
     def get_target_lm_head_row_indices(self) -> Optional[dict[str, Any]]:
         """Return target lm_head row indices needed by the current drafter loss."""
+        if getattr(self.backend, "model_type", None) == "dspine":
+            # The refinement objective scores candidates over the complete vocabulary.
+            return None
         if self._is_block_drafter_backend():
             return self._build_target_lm_head_row_indices_from_dflash_data()
         if getattr(self.backend, "model_type", None) != "eagle3":
@@ -4766,6 +4803,9 @@ class DrafterBaseTrainer:
                 self._target_lm_head_weight_step,
                 probe_norms,
             )
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            self.backend.actor_input_embedding = self._pending_dspine_input_embedding
+            self._pending_dspine_input_embedding = None
         self._applied_target_lm_head_weight_step = self._target_lm_head_weight_step
         self._pending_target_lm_head_weight = None
         self._pending_target_lm_head_row_indices = None
@@ -5526,6 +5566,9 @@ class DrafterBaseTrainer:
                     else None
                 ),
             }
+            for key in ("last_hidden_state_norm", "target_layer_ids"):
+                if key in batch:
+                    data_item[key] = batch[key]
             if data_item[TRACE_KEY] is not None:
                 from verl_speco.integration.verify_trace import align_trace_to_prompt
 
@@ -5906,6 +5949,13 @@ class DrafterBaseTrainer:
                 batch[target_key], target_key, clip_value
             )
             batch[target_key] = target_tensor
+            mask_invalid_labels = getattr(self.backend, "mask_invalid_labels", None)
+            if (
+                target_key == "target_last_hidden_states"
+                and mask_invalid_labels is not None
+            ):
+                mask_invalid_labels(batch, bad_target_rows)
+                continue
             if logger.isEnabledFor(logging.DEBUG):
                 masked_tokens = int(
                     ((batch["loss_mask"] > 0) & bad_target_rows)
@@ -7650,6 +7700,10 @@ class DrafterBaseTrainer:
         if self.backend.model_type == "eagle3":
             # This batch was rebuilt from _sanitize_training_batch above.
             batch["eagle3_hidden_states_sanitized"] = True
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            batch["_speco_dspine_capture_steps"] = tuple(
+                item.get("global_step") for item in items
+            )
         batch["_speco_pad_size"] = pad_size_for_batch
         batch["_speco_sample_count"] = items_used
         batch["_speco_sample_ids"] = tuple(used_sample_ids)
@@ -8934,9 +8988,16 @@ class DrafterBaseTrainer:
         else:
             # Keep Sync's original timing boundary: readiness is not part of
             # batch preparation, and no Bubble control helper is involved.
-            batch = self.prepare_training_batch(
-                min_sample_step=min_sample_step, max_sample_step=max_sample_step
-            )
+            try:
+                batch = self.prepare_training_batch(
+                    min_sample_step=min_sample_step, max_sample_step=max_sample_step
+                )
+            except Exception:
+                if getattr(self.backend, "requires_actor_snapshot", False):
+                    # Peers are about to vote on readiness. A failed capture
+                    # must join that vote before propagating the local error.
+                    self._sync_batch_readiness(False)
+                raise
         self.record_training_timing(
             "timing_s/drafter_prepare_batch", training_stage_clock(self) - prepare_ts
         )
@@ -9025,6 +9086,19 @@ class DrafterBaseTrainer:
             return self.model.clip_grad_norm_(max_norm=1.0)
         return torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
 
+    def _validate_dspine_snapshot(self, batch, step: int) -> None:
+        distributed = (
+            self.training_device_mesh is not None and self._get_dp_world_size() > 1
+        )
+        self.backend.validate_snapshot(
+            batch,
+            step,
+            applied=self._applied_target_lm_head_weight_step,
+            embedding=self.backend.actor_input_embedding,
+            device=self.runtime_device,
+            group=self._get_dp_group() if distributed else None,
+        )
+
     async def _training_step_on_batch(
         self,
         batch: dict[str, torch.Tensor],
@@ -9036,6 +9110,8 @@ class DrafterBaseTrainer:
         padding_batch: bool = False,
     ) -> bool:
         history = history_sample_ids is not None
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            self._validate_dspine_snapshot(batch, step)
         self.model.train()
         accumulation_steps = max(int(accumulation_steps), 1)
         accumulation_index = max(int(accumulation_index), 0)
@@ -9054,7 +9130,8 @@ class DrafterBaseTrainer:
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
         sample_ids = batch.get("_speco_sample_ids", ())
-        dspine_window = self.backend.model_type == "dspine" and accumulation_steps > 1
+        dspine = self.backend.model_type == "dspine"
+        dspine_window = dspine and accumulation_steps > 1
         if dspine_window:
             if accumulation_index == 0:
                 self._dspine_window_sample_count = 0
@@ -9135,9 +9212,11 @@ class DrafterBaseTrainer:
             self._require_dspark_history_ready(error, "forward")
         assert loss_dict is not None
         step_accuracy: dict[str, Any] = {}
+        # Commit DSpine diagnostics at the same boundary as the per-sequence
+        # loss. A skipped batch must contribute to neither numerator.
         if history:
             step_accuracy = self._record_dflash_training_metrics(history_accuracy) or {}
-        elif not getattr(self, "combine_standalone_metrics", False):
+        elif not dspine and not getattr(self, "combine_standalone_metrics", False):
             step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
         self.record_training_timing(
             "timing_s/drafter_forward_loss", training_stage_clock(self) - forward_ts
@@ -9150,9 +9229,12 @@ class DrafterBaseTrainer:
             if getattr(self, "_standalone_validate_grad_graph", False)
             else {}
         )
+        pending_diagnostics: dict[str, float] = {}
         if getattr(self, "combine_standalone_metrics", False):
             statistics = self._reduce_standalone_step_statistics(
-                loss_dict, **graph_options
+                loss_dict,
+                pending_diagnostics=pending_diagnostics if dspine else None,
+                **graph_options,
             )
             step_accuracy = getattr(self, "_last_step_metrics", None) or {}
         else:
@@ -9220,6 +9302,15 @@ class DrafterBaseTrainer:
                 raise FloatingPointError("DSpark history loss is non-finite")
             return False
 
+        if dspine:
+            if pending_diagnostics:
+                step_accuracy = self._accumulate_training_diagnostics(
+                    list(pending_diagnostics),
+                    list(pending_diagnostics.values()),
+                )
+            else:
+                step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
+
         if (
             not history
             and self.backend.model_type
@@ -9232,19 +9323,23 @@ class DrafterBaseTrainer:
                 "dspine",
                 "lilicorr",
             }
-            and getattr(self.backend, "enable_standalone_training_metrics", False)
+            and (
+                getattr(self.backend, "enable_standalone_training_metrics", False)
+                or getattr(self.backend, "requires_actor_snapshot", False)
+            )
         ):
-            # Log the actual globally reduced optimization objective, including
-            # the backend's CE/L1 weights and token normalization.
+            # DSpine normalizes the objective and its components by the total
+            # number of real sequences across the updates in this interval.
             loss_key = f"{self.backend.model_type}/loss"
-            value = float(loss.detach().item())
-            if self.backend.model_type == "dspine":
+            if dspine:
                 sequences = float(global_tokens.item())
                 self._training_metric_sums["dspine/loss_sequences"] = (
                     self._training_metric_sums.get("dspine/loss_sequences", 0.0)
                     + sequences
                 )
                 value = float(global_ploss.item())
+            else:
+                value = float(loss.detach().item())
             self._training_metric_sums[loss_key] = (
                 self._training_metric_sums.get(loss_key, 0.0) + value
             )
@@ -9431,7 +9526,7 @@ class DrafterBaseTrainer:
         )
 
     def get_model_state_dict(self) -> Optional[dict[str, torch.Tensor]]:
-        """Get trainable model state dict (excluding frozen layers)."""
+        """Get the runtime payload, including frozen state when required."""
         if not self.model:
             return None
 
@@ -9447,9 +9542,14 @@ class DrafterBaseTrainer:
 
         try:
             training_cfg = self.config.rollout.drafter.training
-
+            # DSpine's loader rebuilds its bridge on each publication. Include
+            # the backbone, codebook and integer format markers together.
+            full_dspine = (
+                getattr(getattr(self, "backend", None), "model_type", None) == "dspine"
+            )
             if (
-                not getattr(self, "_bubble_time_enabled", False)
+                not full_dspine
+                and not getattr(self, "_bubble_time_enabled", False)
                 and self.training_device_mesh is not None
                 and not isinstance(self.model, FSDP)
                 and not self._is_ddp_wrapped()
@@ -9483,7 +9583,11 @@ class DrafterBaseTrainer:
                 if snapshot is not None:
                     self._record_gpu_transfer("publish_snapshot", publish_stats)
                     return snapshot or None
-            trainable_state = self._get_trainable_state_dict()
+            trainable_state = (
+                self._get_pretrained_export_state_dict()
+                if full_dspine
+                else self._get_trainable_state_dict()
+            )
             if not trainable_state:
                 return None
             training_cfg = self.config.rollout.drafter.training
@@ -9491,11 +9595,16 @@ class DrafterBaseTrainer:
             if isinstance(patterns, str):
                 patterns = [patterns]
             if patterns:
-                trainable_state = {
+                filtered_state = {
                     k: v
                     for k, v in trainable_state.items()
                     if any(fnmatch.fnmatch(k, pattern) for pattern in patterns)
                 }
+                if full_dspine and len(filtered_state) != len(trainable_state):
+                    raise ValueError(
+                        "DSpine publication requires the complete checkpoint"
+                    )
+                trainable_state = filtered_state
                 if not trainable_state:
                     logger.debug(
                         "[Rank %s] No drafter parameters matched publish_param_name_patterns=%s",
@@ -9516,7 +9625,7 @@ class DrafterBaseTrainer:
             result = {
                 k: (
                     v.detach().to(dtype=dtype, device="cpu").contiguous()
-                    if dtype is not None
+                    if dtype is not None and v.is_floating_point()
                     else v.detach().cpu().contiguous()
                 )
                 for k, v in trainable_state.items()
