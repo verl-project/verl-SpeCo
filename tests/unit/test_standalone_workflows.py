@@ -15,11 +15,11 @@ from verl_speco.standalone_tq_training_launcher import (
 from verl_speco.trainer.standalone_data import validate_standalone_training_source
 
 
-def _args():
+def _args(algorithm="DSPARK"):
     return [
         "data.train_files=/data/train.jsonl",
         "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
-        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK",
+        f"actor_rollout_ref.rollout.drafter.speculative_algorithm={algorithm}",
         "actor_rollout_ref.rollout.drafter.training.max_steps=1",
     ]
 
@@ -41,6 +41,39 @@ def test_streaming_training_requires_ray_scheduler(source):
     with pytest.raises(ValueError, match="Ray Producer/Consumer"):
         validate_standalone_training_source(training)
     validate_standalone_training_source(training, scheduled_commands=object())
+
+
+@pytest.mark.parametrize("source", ["online", "saved_hidden"])
+@pytest.mark.parametrize("store", ["vllm_safetensors", "tq", "ray_reference"])
+def test_dspine_launchers_require_complete_files(source, store):
+    from verl_speco.draft_train_launcher import validate_feature_store_launch_config
+
+    args = [
+        *_args("DSPINE"),
+        f"actor_rollout_ref.rollout.drafter.training.feature_store.type={store}",
+        f"speco.draft_training.data_source={source}",
+    ]
+    # The Ray entry point always creates a streaming producer, even when a
+    # caller passes a file store override. Reject before opening a manifest.
+    with pytest.raises(ValueError, match="DSpine.*vllm_safetensors"):
+        resolve_pipeline_config(args, environ={})
+    if store == "vllm_safetensors" and source == "online":
+        validate_feature_store_launch_config(args)
+    else:
+        with pytest.raises(ValueError, match="DSpine.*vllm_safetensors"):
+            validate_feature_store_launch_config(args)
+
+
+def test_direct_dspine_producer_rejected_before_endpoint_setup():
+    from verl_speco.standalone_tq_producer import validate_producer_config
+
+    drafter = {"speculative_algorithm": "dspine", "training": {"transfer_queue": {}}}
+    config = {
+        "speco": {"standalone_tq_producer": {}},
+        "actor_rollout_ref": {"rollout": {"drafter": drafter}},
+    }
+    with pytest.raises(ValueError, match="DSpine.*offline"):
+        validate_producer_config(config)
 
 
 def test_thread_pipeline_is_rejected():

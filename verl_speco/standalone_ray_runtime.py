@@ -155,11 +155,13 @@ def _split_reference_metadata(entries, limit, clock_node_id, producer_incarnatio
     return groups
 
 
-def _accept_reference_entries(items, *, run_id, seen_keys, seen_references):
+def _accept_reference_entries(
+    items, *, run_id, seen_keys, seen_references, allow_shared_files=False
+):
     """Validate a whole delivery before mutating the scheduler's identity ledger.
 
-    One reference may belong to only one active sample at a time.
-    This prevents an earlier batch from freeing data still needed by a later one.
+    Temporary references have one active owner so an earlier batch cannot free
+    another batch's payload. Persistent offline files may be shared across epochs.
     Retried deliveries of the same sample must have identical metadata.
     """
     from verl_speco.trainer.standalone_data import ReadyEntry
@@ -194,11 +196,12 @@ def _accept_reference_entries(items, *, run_id, seen_keys, seen_references):
             tag["backend"],
             tag["hidden_states_path"] if tag["backend"] == "file" else tag["handle"],
         )
-        owner = new_references.get(reference, seen_references.get(reference))
-        if owner is not None and owner != key:
-            raise ValueError("Hidden reference belongs to multiple samples")
+        if not (allow_shared_files and tag["backend"] == "file"):
+            owner = new_references.get(reference, seen_references.get(reference))
+            if owner is not None and owner != key:
+                raise ValueError("Hidden reference belongs to multiple samples")
+            new_references[reference] = key
         new_keys[key] = fingerprint
-        new_references[reference] = key
         incoming.append(ReadyEntry(key, tag))
     seen_keys.update(new_keys)
     seen_references.update(new_references)
@@ -911,6 +914,8 @@ class StandaloneProducerActor:
         if self._reference_file_store is not None:
             for entry in entries:
                 tag = entry.get("tag", {})
+                if tag.get("sample_unavailable"):
+                    continue
                 if tag.get("backend") != "file" or not isinstance(
                     tag.get("hidden_states_path"), str
                 ):
@@ -931,6 +936,9 @@ class StandaloneProducerActor:
                 raise ValueError("Invalid or duplicate file reference credit")
             for entry in entries:
                 tag = entry.get("tag", {})
+                if tag.get("sample_unavailable"):
+                    file_sizes[entry["key"]] = 0
+                    continue
                 if tag.get("backend") != "file" or not isinstance(
                     tag.get("hidden_states_path"), str
                 ):
@@ -2106,6 +2114,13 @@ class StandaloneRayTrainer:
         self.ray = ray_module
         self.producer_config = compose_runtime_config(commands.producer_overrides)
         self.consumer_config = compose_runtime_config(commands.consumer_overrides)
+        from verl_speco.trainer.scheduler.epoch_pipeline import (
+            configure_epoch_pipeline,
+        )
+
+        self.epoch_pipeline = configure_epoch_pipeline(
+            self.producer_config, self.consumer_config, commands.consumer_overrides
+        )
         self.worker_group_factory = worker_group_factory
         self.queue_factory = queue_factory
         self.feature_store_factory = feature_store_factory
@@ -2123,6 +2138,9 @@ class StandaloneRayTrainer:
             * int(self.consumer_config.speco.draft_training.nproc_per_node)
             * int(self.consumer_config.speco.draft_training.nnodes)
         )
+        epoch = getattr(self, "epoch_pipeline", None)
+        if epoch is not None:
+            global_batch = epoch.max_samples
         scheduler_cfg = self.consumer_config.speco.draft_training.get("scheduler") or {}
         producer_cfg = self.producer_config.speco.standalone_tq_producer
         max_pending = int(producer_cfg.max_pending_samples)
@@ -2130,6 +2148,8 @@ class StandaloneRayTrainer:
         low = int(scheduler_cfg.get("low_watermark_samples", 0) or default_low)
         default_high = max(max_pending, low + global_batch)
         high = int(scheduler_cfg.get("high_watermark_samples", 0) or default_high)
+        if epoch is not None:
+            low, high = max(low, global_batch), max(high, global_batch + 1)
         return QueueScheduleConfig(low, high, global_batch)
 
     def init_workers(self) -> None:
@@ -2610,6 +2630,9 @@ class StandaloneRayTrainer:
                     run_id=store.run_id,
                     seen_keys=seen_file_keys,
                     seen_references=seen_file_references,
+                    allow_shared_files=not getattr(
+                        store, "release_hidden_states_after_use", True
+                    ),
                 )
                 shutdown_entries.update((entry.key, entry) for entry in incoming)
             elif event.get("kind") == "producer_done":
@@ -2645,14 +2668,27 @@ class StandaloneRayTrainer:
         }
 
         def submit_training_command(plan, selected_entries):
-            assignments = build_assignments(
-                selected_entries,
-                batch_size=config.global_batch_size // world_size,
-                world_size=world_size,
-                balance_by_tokens=balance_by_tokens,
-                allow_uneven=tail_policy == "partial",
-                allow_empty=tail_policy == "partial" and supports_empty_ranks,
-            )
+            epoch = getattr(self, "epoch_pipeline", None)
+            if epoch is not None:
+                step = initial_optimizer_step + completed_steps + len(plans.pending) - 1
+                assignments = epoch.assignments(step, selected_entries)
+                batch = epoch.batches[step]
+                logger.info(
+                    "Standalone epoch=%s batch=%s optimizer_step=%s packed_tokens=%s",
+                    batch.epoch + 1,
+                    batch.batch_index + 1,
+                    step + 1,
+                    epoch.packed_tokens(assignments),
+                )
+            else:
+                assignments = build_assignments(
+                    selected_entries,
+                    batch_size=config.global_batch_size // world_size,
+                    world_size=world_size,
+                    balance_by_tokens=balance_by_tokens,
+                    allow_uneven=tail_policy == "partial",
+                    allow_empty=tail_policy == "partial" and supports_empty_ranks,
+                )
             command = {
                 "kind": "batch",
                 "plan_id": plans.pending[-1].plan_id,
@@ -2668,6 +2704,14 @@ class StandaloneRayTrainer:
                     for rank_entries in assignments
                 ],
             }
+            if epoch is not None:
+                command["epoch_progress"] = epoch.progress(step)
+                command["rank_local_batch"] = [
+                    epoch.local_ordinal[
+                        epoch.sequence_batch[int(group[0].tag["sequence_no"])]
+                    ]
+                    for group in assignments
+                ]
             if hidden_references and input_identity_required:
                 command["input_identity"] = producer_input_identity
             if hidden_references:
@@ -2768,10 +2812,31 @@ class StandaloneRayTrainer:
         producer_completed = False
         consumer_refs = []
 
-        def context(confirmed_ready: int) -> QueueScheduleContext:
+        def epoch_selection():
+            epoch = getattr(self, "epoch_pipeline", None)
+            if epoch is None:
+                return None
+            return epoch.select_ready(
+                initial_optimizer_step + completed_steps + len(plans.pending),
+                list(plans.ready),
+            )
+
+        def context(
+            confirmed_ready: int, *, training_selection=False
+        ) -> QueueScheduleContext:
+            selected = epoch_selection() if training_selection else None
             return QueueScheduleContext(
-                queue_status=QueueStatus(confirmed_ready),
-                config=config,
+                queue_status=QueueStatus(
+                    confirmed_ready if selected is None else len(selected)
+                ),
+                config=(
+                    replace(
+                        config,
+                        global_batch_size=len(selected) or config.global_batch_size,
+                    )
+                    if selected is not None
+                    else config
+                ),
                 producer_done=producer_done,
                 producer_paused=producer_paused,
                 consumer_training=bool(plans.pending),
@@ -2858,12 +2923,15 @@ class StandaloneRayTrainer:
                 )
 
             while True:
+                chosen = epoch_selection()
+                selected_entries = (
+                    list(islice(plans.ready, config.global_batch_size))
+                    if chosen is None
+                    else chosen
+                )
                 training = scheduler.plan_queue_training(
-                    context(len(plans.ready)),
-                    selected_keys=tuple(
-                        entry.key
-                        for entry in islice(plans.ready, config.global_batch_size)
-                    ),
+                    context(len(plans.ready), training_selection=True),
+                    selected_keys=tuple(entry.key for entry in selected_entries),
                 )
                 if not training.launch:
                     if (
@@ -2877,7 +2945,8 @@ class StandaloneRayTrainer:
                     raise RuntimeError(
                         "Standalone Consumer exited before the Scheduler could submit the next TrainingPlan"
                     )
-                pending, selected = plans.reserve()
+                count = len(chosen) if chosen is not None else config.global_batch_size
+                pending, selected = plans.reserve(size=count, selected_entries=chosen)
                 scheduler.execute_standalone_training_plan(
                     training,
                     runtime_state=pending.runtime,
@@ -2896,6 +2965,15 @@ class StandaloneRayTrainer:
                 consumer_stop_requested = True
                 return True
             if producer_done and not plans.pending and consumer_ready:
+                epoch = getattr(self, "epoch_pipeline", None)
+                if epoch is not None:
+                    if initial_optimizer_step + completed_steps != len(epoch.batches):
+                        raise RuntimeError(
+                            "Producer finished before the scheduled epoch batches were ready"
+                        )
+                    scheduler.stop_standalone_consumer()
+                    consumer_stop_requested = True
+                    return True
                 # Consumer clear has succeeded for every completed plan. Verify
                 # the tail once, even if a publication notification was delayed.
                 if not refreshed:
@@ -3137,6 +3215,9 @@ class StandaloneRayTrainer:
                         run_id=store.run_id,
                         seen_keys=seen_file_keys,
                         seen_references=seen_file_references,
+                        allow_shared_files=not getattr(
+                            store, "release_hidden_states_after_use", True
+                        ),
                     )
                     if len(incoming) != len(event["entries"]):
                         raise ValueError(
@@ -3148,6 +3229,8 @@ class StandaloneRayTrainer:
                         )
                     for entry in incoming:
                         reference_received_times[entry.key] = (received_at, event_age)
+                    if getattr(self, "epoch_pipeline", None) is not None:
+                        self.epoch_pipeline.note_ready(incoming)
                     plans.refresh([*plans.ready, *incoming])
                     ready_hint += len(incoming)
                     last_reference_batch_id = batch_id

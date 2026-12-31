@@ -25,6 +25,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 LILICORR_EXAMPLE = "examples/run_qwen3-8b_drafter_lilicorr_vllm_npu.sh"
+DSPINE_EXAMPLE = "examples/run_qwen3-8b_drafter_dspine_separate_training.sh"
 AUTOMATIC_NPU_CASES = {
     f"examples/run_qwen3-8b_drafter_{algorithm}_vllm_npu.sh": algorithm
     for algorithm in ("eagle3", "dflash", "dspark")
@@ -44,6 +45,9 @@ def configured_environment(environment):
 
 
 def command_for(example, env, args):
+    if example == DSPINE_EXAMPLE:
+        # The no-argument command prints help and exits successfully.
+        return ["bash", example, "train", *args]
     if example not in AUTOMATIC_NPU_CASES:
         return ["bash", example, *args]
     for source, target in {

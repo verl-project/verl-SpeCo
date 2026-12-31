@@ -351,11 +351,16 @@ class DFlashDraftModel(PreTrainedModel):
     _tied_weights_keys: list[str] = []
     all_tied_weights_keys: list[str] = []
 
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: PretrainedConfig, _stack_depth: int | None = None):
+        """``_stack_depth`` optionally overrides the decoder-stack depth without
+        mutating the (shared) config object: DSV4 passes 0 because its sparse
+        backbone replaces the DFlash stack entirely."""
         super().__init__(config)
         self.config = config
         self.hidden_size = config.hidden_size
-        self.num_layers = config.num_hidden_layers
+        self.num_layers = (
+            config.num_hidden_layers if _stack_depth is None else int(_stack_depth)
+        )
         target_num_hidden = int(
             getattr(
                 config,
@@ -407,14 +412,34 @@ class DFlashDraftModel(PreTrainedModel):
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def extract_context_feature(
-        self, all_hidden_states: list[torch.Tensor]
+        self, all_hidden_states: torch.Tensor | list[torch.Tensor]
     ) -> torch.Tensor:
-        if len(all_hidden_states) != self.num_context_layers:
-            raise ValueError(
-                f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
-            )
-        concatenated = torch.cat(all_hidden_states, dim=-1).to(self.fc.weight.dtype)
-        return self.hidden_norm(self.fc(concatenated))
+        """Project auxiliary target-layer features into the draft hidden space.
+
+        ``all_hidden_states`` is either the already concatenated tensor of
+        shape ``[batch, context_tokens, num_context_layers * target_hidden_size]``
+        or the legacy list of per-layer tensors. The Tensor path validates rank
+        and width and avoids the split-plus-concatenate round trip; the list
+        path keeps the existing layer-count contract.
+        """
+        if isinstance(all_hidden_states, torch.Tensor):
+            if (
+                all_hidden_states.ndim != 3
+                or all_hidden_states.shape[-1] != self.fc.in_features
+            ):
+                raise ValueError(
+                    "Expected concatenated auxiliary hidden states with shape "
+                    f"[batch, context_tokens, {self.fc.in_features}], "
+                    f"got {tuple(all_hidden_states.shape)}"
+                )
+            features = all_hidden_states.contiguous()
+        else:
+            if len(all_hidden_states) != self.num_context_layers:
+                raise ValueError(
+                    f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
+                )
+            features = torch.cat(all_hidden_states, dim=-1)
+        return self.hidden_norm(self.fc(features.to(self.fc.weight.dtype)))
 
     def forward(
         self,

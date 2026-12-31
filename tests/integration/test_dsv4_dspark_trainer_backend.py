@@ -23,9 +23,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-dsv4_backend = pytest.importorskip(
-    "verl_speco.backends.dsv4_dspark_trainer_backend"
-)
+dsv4_backend = pytest.importorskip("verl_speco.backends.dsv4_dspark_trainer_backend")
 dsv4_models = pytest.importorskip("verl_speco.models.dsv4_dspark")
 dsv4_weights = pytest.importorskip("verl_speco.models.dsv4_dspark.weights")
 dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
@@ -63,7 +61,6 @@ def _tiny_dsv4_config(**overrides) -> DSV4DSparkConfig:
         dsv4_q_lora_rank=16,
         dsv4_o_lora_rank=16,
         dsv4_o_groups=2,
-        dsv4_window_size=128,
         dsv4_rope_theta=10000.0,
         dsv4_rope_factor=16.0,
         dsv4_original_seq_len=65536,
@@ -93,9 +90,7 @@ def _tiny_training_model(**overrides) -> DSparkTrainingModel:
         distribution_loss_impl="eager",
     )
     kwargs.update(overrides)
-    return DSparkTrainingModel(
-        draft_model=DSV4DSparkDraftModel(config), **kwargs
-    )
+    return DSparkTrainingModel(draft_model=DSV4DSparkDraftModel(config), **kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -124,6 +119,281 @@ def test_dsv4_config_default_architecture():
     assert config.model_type == "dsv4_dspark"
     assert config.dsv4_num_heads == 4
     assert config.dsv4_hc_mult == 2
+
+
+def test_dsv4_released_config_strips_target_fields_and_applies_backbone_defaults():
+    released = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "hidden_size": 64,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 4,
+        "head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "q_lora_rank": 16,
+        "o_lora_rank": 16,
+        "o_groups": 2,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "moe_intermediate_size": 32,
+        "dspark_n_routed_experts": 4,
+        "dspark_num_experts_per_tok": 2,
+        "dspark_target_layer_ids": [6, 7],
+        "dspark_noise_token_id": 127,
+        "layer_types": ["sliding_attention", "full_attention"] * 4,
+        "sliding_window": 2048,
+        "rope_theta": 10000,
+        "rope_scaling": {
+            "type": "yarn",
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        },
+        "scoring_func": "softmax",
+        "routed_scaling_factor": 1.5,
+        "swiglu_limit": 10.0,
+    }
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(released)
+
+    assert config.architectures == ["DSV4DSparkDraftModel"]
+    assert getattr(config, "layer_types", None) is None
+    assert getattr(config, "rope_scaling", None) is None
+    assert config.dsv4_num_heads == 4
+    assert config.dsv4_head_dim == 16
+    assert config.dsv4_rope_head_dim == 8
+    assert config.dsv4_q_lora_rank == 16
+    assert config.dsv4_o_lora_rank == 16
+    assert config.dsv4_o_groups == 2
+    assert config.dsv4_n_routed_experts == 4
+    assert config.dsv4_n_activated_experts == 2
+    assert config.dsv4_moe_inter_dim == 32
+    assert config.dsv4_original_seq_len == 65536
+    assert config.dsv4_beta_fast == 32
+    assert config.dsv4_beta_slow == 1
+    assert config.dsv4_score_func == "softmax"
+    assert config.target_layer_ids == [6, 7]
+    assert config.use_sliding_window is False
+
+
+def _released_dsv4_config_dict(**overrides) -> dict:
+    config = {
+        "model_type": "deepseek_v4",
+        "hidden_size": 64,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 4,
+        "head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "q_lora_rank": 16,
+        "o_lora_rank": 16,
+        "o_groups": 2,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "moe_intermediate_size": 32,
+        "dspark_n_routed_experts": 4,
+        "dspark_num_experts_per_tok": 2,
+        "dspark_target_layer_ids": [6, 7],
+        "dspark_noise_token_id": 127,
+        "scoring_func": "softmax",
+        "routed_scaling_factor": 1.5,
+        "swiglu_limit": 10.0,
+    }
+    config.update(overrides)
+    return config
+
+
+def test_dsv4_released_config_reads_rope_parameters_v5():
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            rope_parameters={
+                "rope_theta": 1_000_000.0,
+                "rope_type": "yarn",
+                "factor": 8,
+                "original_max_position_embeddings": 32768,
+                "beta_fast": 16,
+                "beta_slow": 2,
+            }
+        )
+    )
+
+    assert config.dsv4_rope_theta == 1_000_000.0
+    assert config.rope_theta == 1_000_000.0
+    assert config.dsv4_rope_factor == 8
+    assert config.dsv4_original_seq_len == 32768
+    assert config.dsv4_beta_fast == 16
+    assert config.dsv4_beta_slow == 2
+
+
+def test_dsv4_explicit_rope_overrides_beat_released_config():
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            rope_parameters={
+                "rope_theta": 1_000_000.0,
+                "rope_type": "yarn",
+                "factor": 8,
+                "original_max_position_embeddings": 32768,
+            },
+            dsv4_rope_theta=2_000_000.0,
+            dsv4_rope_factor=4,
+            dsv4_original_seq_len=1024,
+            dsv4_beta_fast=8,
+            dsv4_beta_slow=0.5,
+        )
+    )
+
+    assert config.dsv4_rope_theta == 2_000_000.0
+    assert config.dsv4_rope_factor == 4
+    assert config.dsv4_original_seq_len == 1024
+    assert config.dsv4_beta_fast == 8
+    assert config.dsv4_beta_slow == 0.5
+
+
+@pytest.mark.parametrize("key", ("rope_scaling", "rope_parameters"))
+@pytest.mark.parametrize("bad_value", ([], [1], "yarn", 5))
+def test_dsv4_released_config_rejects_malformed_rope_fields(key, bad_value):
+    with pytest.raises(ValueError, match=key):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(**{key: bad_value})
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {"dsv4_rope_theta": 0.0},
+        {"dsv4_rope_theta": -1.0},
+        {"dsv4_rope_factor": 0.0},
+        {"dsv4_rope_factor": -1.0},
+        {"dsv4_original_seq_len": -1},
+        {"dsv4_beta_fast": 0.0},
+        {"dsv4_beta_slow": -1.0},
+    ),
+)
+def test_dsv4_released_config_rejects_invalid_rope_values(overrides):
+    key = next(iter(overrides))
+    with pytest.raises(ValueError, match=key):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(_released_dsv4_config_dict(**overrides))
+
+
+def test_dsv4_released_config_rejects_invalid_rope_scaling_factor():
+    with pytest.raises(ValueError, match="dsv4_rope_factor"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(rope_scaling={"type": "yarn", "factor": 0})
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "type_key"),
+    (("rope_scaling", "type"), ("rope_parameters", "rope_type")),
+)
+def test_dsv4_explicit_default_rope_type_disables_scaling(key, type_key):
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            **{
+                key: {
+                    type_key: "default",
+                    "rope_theta": 1_000_000.0,
+                    "factor": 8,
+                    "original_max_position_embeddings": 32768,
+                }
+            }
+        )
+    )
+
+    assert config.dsv4_rope_theta == 1_000_000.0
+    assert config.dsv4_rope_factor == 1.0
+    assert config.dsv4_original_seq_len == 0
+
+
+def test_dsv4_absent_rope_type_keeps_legacy_yarn_defaults():
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(rope_theta=1_000_000.0)
+    )
+
+    assert config.dsv4_rope_theta == 1_000_000.0
+    assert config.dsv4_rope_factor == 16.0
+    assert config.dsv4_original_seq_len == 65536
+
+
+def test_dsv4_released_config_rejects_unsupported_rope_type():
+    with pytest.raises(ValueError, match="unsupported rope_type"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(
+                rope_parameters={"rope_type": "linear", "factor": 2.0}
+            )
+        )
+
+
+@pytest.mark.parametrize("key", ("rope_scaling", "rope_parameters"))
+def test_dsv4_released_config_rejects_nested_v5_main_compress_rope(key):
+    nested = {
+        "main": {
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+        },
+        "compress": {
+            "rope_type": "yarn",
+            "rope_theta": 1000000.0,
+            "factor": 8,
+            "original_max_position_embeddings": 32768,
+        },
+    }
+    with pytest.raises(ValueError, match="unsupported nested RoPE blocks"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(**{key: nested})
+        )
+
+
+def test_dsv4_default_rope_type_produces_unscaled_freqs():
+    from verl_speco.models.dsv4_dspark.backbone.rotary import precompute_freqs_cis
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            qk_rope_head_dim=64,
+            rope_theta=1_000_000.0,
+            rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0},
+        )
+    )
+    actual = precompute_freqs_cis(
+        config.dsv4_rope_head_dim,
+        16,
+        config.dsv4_original_seq_len,
+        config.dsv4_rope_theta,
+        config.dsv4_rope_factor,
+        config.dsv4_beta_fast,
+        config.dsv4_beta_slow,
+    )
+    expected = precompute_freqs_cis(
+        config.dsv4_rope_head_dim,
+        16,
+        0,
+        config.dsv4_rope_theta,
+        1.0,
+        config.dsv4_beta_fast,
+        config.dsv4_beta_slow,
+    )
+    torch.testing.assert_close(actual, expected)
+
+    scaled = precompute_freqs_cis(
+        config.dsv4_rope_head_dim,
+        16,
+        32768,
+        config.dsv4_rope_theta,
+        16.0,
+        config.dsv4_beta_fast,
+        config.dsv4_beta_slow,
+    )
+    assert not torch.allclose(actual, scaled)
+
+
+def test_dsv4_model_construction_preserves_config_depth():
+    config = _tiny_dsv4_config()
+    model = DSV4DSparkDraftModel(config)
+
+    assert config.num_hidden_layers == 2
+    assert model.num_layers == 2
+    assert model.config.num_hidden_layers == 2
 
 
 def test_dsv4_config_pretrained_roundtrip(tmp_path):
@@ -194,6 +464,13 @@ def _fallback_training_cfg() -> dict:
     }
 
 
+def _released_full_state(model, n_layers=2):
+    from verl_speco.tools.convert_checkpoint import convert
+
+    state, _skipped, _n_unstacked = convert(model.state_dict(), n_layers)
+    return state
+
+
 def test_dsv4_fallback_config_uses_dsv4_backbone_defaults():
     backend = _backend(_fallback_training_cfg())
     config = backend._build_fallback_config(_target_hf_config())
@@ -211,12 +488,322 @@ def test_dsv4_normalize_config_overrides_num_context_layers():
     config = _tiny_dsv4_config()
     config.num_context_layers = 5
 
-    normalized = backend._normalize_dflash_config(
-        config, _target_hf_config(), None, ""
-    )
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.num_context_layers == 2
     assert normalized.target_layer_ids == [5, 6]
+
+
+def test_dsv4_normalize_config_warns_when_checkpoint_wins_target_layer_ids(caplog):
+    """M4: a checkpoint-provided target_layer_ids intentionally wins over the
+    training override — but the override being dropped must be logged."""
+    import logging as _logging
+
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    # The checkpoint path already carries its own selection.
+    config.target_layer_ids = [1, 3]
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    # The checkpoint selection survives; the override is dropped with a warning.
+    assert normalized.target_layer_ids == [1, 3]
+    assert any(
+        "ignoring the training override" in record.message
+        and "[1, 3]" in record.message
+        and "[5, 6]" in record.message
+        for record in caplog.records
+    )
+
+    # Identical values must NOT warn (no spurious noise).
+    config.target_layer_ids = [5, 6]
+    caplog.clear()
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+    assert not any(
+        "ignoring the training override" in r.message for r in caplog.records
+    )
+
+
+def test_dsv4_normalize_config_fills_target_layer_ids_from_training_default(caplog):
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = None
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+    assert normalized.target_layer_ids == [5, 6]
+
+
+def test_dsv4_normalize_checkpoint_without_target_layer_ids_uses_last_layers():
+    training_cfg = _fallback_training_cfg()
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config._source_checkpoint_config = {}
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [6, 7]
+
+
+def test_dsv4_normalize_preserves_nested_checkpoint_target_layer_ids():
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config.dflash_config = {"target_layer_ids": [0, 1]}
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [0, 1]
+
+
+def test_dsv4_normalize_nested_checkpoint_ids_beat_yaml_default(caplog):
+    import logging as _logging
+
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config.dflash_config = {"target_layer_ids": [0, 1]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [0, 1]
+    assert any("ignoring the training override" in record.message for record in caplog.records)
+
+
+def test_dsv4_normalize_nested_checkpoint_ids_bypass_out_of_range_default():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_num_target_layers"] = 3
+    training_cfg["dsv4_dspark_target_layer_ids"] = [40, 41, 42]
+    backend = _backend(training_cfg)
+    target_cfg = _target_hf_config()
+    target_cfg.num_hidden_layers = 40
+    config = _tiny_dsv4_config(
+        target_num_hidden_layers=40,
+        num_context_layers=3,
+        target_layer_ids=None,
+    )
+    config.dflash_config = {"target_layer_ids": [37, 38, 39]}
+
+    normalized = backend._normalize_dflash_config(config, target_cfg, None, "")
+
+    assert normalized.target_layer_ids == [37, 38, 39]
+
+
+def test_dsv4_normalize_dsv4_spark_child_target_layer_ids():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config.dsv4_dspark_config = {"target_layer_ids": [1, 2]}
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "source_key", ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids")
+)
+def test_dsv4_normalize_converts_output_indexed_checkpoint_aliases(source_key):
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = [2, 6]  # legacy config loader lifted verbatim
+    config._source_checkpoint_config = {source_key: [2, 6]}
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [1, 5]
+
+
+@pytest.mark.parametrize(
+    "source_config",
+    (
+        {
+            "target_layer_ids": [1, 5],
+            "eagle_aux_hidden_state_layer_ids": [3, 7],
+        },
+        {
+            "target_layer_ids": [1, 5],
+            "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+        },
+    ),
+)
+def test_dsv4_normalize_rejects_conflicting_checkpoint_layer_ids(source_config):
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config(target_layer_ids=[1, 5])
+    config._source_checkpoint_config = source_config
+
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+
+def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 7]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = None
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+    assert normalized.target_layer_ids == [6, 7]
+
+
+def test_dsv4_normalize_rejects_out_of_range_training_default():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 8]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = None
+
+    with pytest.raises(ValueError, match="training default.*out of range"):
+        backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+
+@pytest.mark.parametrize(
+    "source_key",
+    ("target_layer_ids", "dspark_target_layer_ids"),
+)
+def test_dsv4_normalize_still_migrates_legacy_checkpoint_target_layer_ids(
+    caplog, source_key
+):
+    import logging as _logging
+
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = [6, 8]
+    config._source_checkpoint_config = {source_key: [6, 8]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [5, 7]
+    assert any(
+        "migrating legacy output-index" in record.message for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    "source_key",
+    ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids"),
+)
+def test_dsv4_normalize_output_aliases_do_not_warn_legacy_migration(
+    caplog, source_key
+):
+    import logging as _logging
+
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = [6, 8]
+    config._source_checkpoint_config = {source_key: [6, 8]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [5, 7]
+    assert not any(
+        "migrating legacy output-index" in record.message for record in caplog.records
+    )
+
+
+def test_dsv4_normalize_rejects_out_of_range_target_layer_ids_without_migration(
+    caplog,
+):
+    import logging as _logging
+
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = [5, 9]  # 9 exceeds target_depth=8
+    config._source_checkpoint_config = {"target_layer_ids": [5, 9]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [5, 9]
+    assert not any(
+        "migrating legacy output-index" in record.message for record in caplog.records
+    )
+    with pytest.raises(ValueError, match="target_layer_ids must be decoder IDs"):
+        DSV4DSparkDraftModel(normalized)
+
+
+def test_dsv4_normalize_migrates_checkpoint_before_override_warning(caplog):
+    import logging as _logging
+
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 7]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = [6, 8]  # legacy output IDs -> decoder [5, 7]
+    config._source_checkpoint_config = {"target_layer_ids": [6, 8]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [5, 7]
+    messages = [record.message for record in caplog.records]
+    assert any("migrating legacy output-index" in message for message in messages)
+    assert not any("ignoring the training override" in message for message in messages)
+
+
+def test_dsv4_fallback_training_target_layer_ids_are_not_migrated():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 7]
+    backend = _backend(training_cfg)
+    config = backend._build_fallback_config(_target_hf_config())
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [6, 7]
+
+
+def test_dsv4_fallback_rejects_out_of_range_target_layer_ids():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 8]
+    backend = _backend(training_cfg)
+
+    with pytest.raises(ValueError, match="out of range"):
+        backend._build_fallback_config(_target_hf_config())
+
+
+def test_dsv4_fallback_default_uses_last_target_layers():
+    training_cfg = _fallback_training_cfg()
+    backend = _backend(training_cfg)
+
+    config = backend._build_fallback_config(_target_hf_config())
+
+    assert config.target_layer_ids == [6, 7]
 
 
 def test_dsv4_confidence_topology_reads_dsv4_keys():
@@ -230,9 +817,7 @@ def test_dsv4_confidence_topology_reads_dsv4_keys():
     )
     config = _tiny_dsv4_config(enable_confidence_head=False)
 
-    normalized = backend._normalize_dflash_config(
-        config, _target_hf_config(), None, ""
-    )
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.enable_confidence_head is True
     assert normalized.confidence_head_with_markov is True
@@ -311,7 +896,78 @@ def test_dsv4_draft_model_structure():
     assert len(model.layers) == 2
 
 
-def test_dsv4_training_forward_backward_cpu():
+def test_dsv4_compute_loss_with_concatenated_features_backward_cpu(monkeypatch):
+    model = _tiny_training_model()
+    backend = object.__new__(DSV4DSparkTrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(training={"dspark_l1_loss_alpha": 0.0})
+        )
+    )
+    backend.target_lm_head = SimpleNamespace(
+        fc=SimpleNamespace(weight=torch.randn(128, 64))
+    )
+    backend.use_ulysses_sp = False
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+    loss_mask = torch.ones_like(input_ids, dtype=torch.float32)
+    hidden_states = torch.randn(1, 6, 128)
+    batch = {
+        "input_ids": input_ids,
+        "hidden_states": hidden_states,
+        "loss_mask": loss_mask,
+        "preselected_anchor_positions": torch.tensor([[0, 2]]),
+        "preselected_anchor_keep_mask": torch.ones(1, 2, dtype=torch.bool),
+    }
+
+    def fail_sample(*args, **kwargs):
+        raise AssertionError("preselected anchors should bypass sampling")
+
+    monkeypatch.setattr(DSparkTrainingModel, "_sample_anchor_positions", fail_sample)
+    result = backend.compute_loss(model, batch, 0)
+    loss = result["total_local_ploss"]
+
+    assert torch.isfinite(loss)
+    assert result["local_num_tokens"].item() > 0
+    loss.backward()
+    assert model.draft_model.fc.weight.grad is not None
+    assert model.draft_model.hidden_norm.weight.grad is not None
+    finite = [
+        p.grad is not None and torch.isfinite(p.grad).all().item()
+        for p in model.parameters()
+        if p.requires_grad
+    ]
+    assert finite and all(finite)
+
+
+def test_dsv4_context_feature_tensor_matches_layer_list():
+    torch.manual_seed(23)
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    concatenated = torch.randn(1, 6, 128)
+    list_input = [
+        layer.detach().clone().requires_grad_()
+        for layer in concatenated.split(64, dim=-1)
+    ]
+    tensor_input = concatenated.detach().clone().requires_grad_()
+
+    list_output = model.extract_context_feature(list_input)
+    tensor_output = model.extract_context_feature(tensor_input)
+    torch.testing.assert_close(tensor_output, list_output, atol=0, rtol=0)
+
+    list_output.square().sum().backward()
+    list_fc_grad = model.fc.weight.grad.detach().clone()
+    list_norm_grad = model.hidden_norm.weight.grad.detach().clone()
+    list_input_grad = torch.cat([layer.grad for layer in list_input], dim=-1)
+    model.zero_grad(set_to_none=True)
+    tensor_output.square().sum().backward()
+
+    torch.testing.assert_close(tensor_input.grad, list_input_grad, atol=0, rtol=0)
+    torch.testing.assert_close(model.fc.weight.grad, list_fc_grad, atol=0, rtol=0)
+    torch.testing.assert_close(
+        model.hidden_norm.weight.grad, list_norm_grad, atol=0, rtol=0
+    )
+
+
+def test_dsv4_list_path_training_forward_backward_cpu():
     model = _tiny_training_model()
     input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
     loss_mask = torch.ones_like(input_ids, dtype=torch.float32)
@@ -334,6 +990,48 @@ def test_dsv4_training_forward_backward_cpu():
         if p.requires_grad
     ]
     assert finite and all(finite)
+
+
+def test_dsv4_released_quantized_weights_forward_backward_cpu(tmp_path):
+    from safetensors.torch import save_file
+
+    draft = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    released = _released_full_state(draft)
+    fc_shape = tuple(draft.fc.weight.shape)
+    released["mtp.0.main_proj.weight"] = torch.ones(fc_shape, dtype=torch.float8_e4m3fn)
+    released["mtp.0.main_proj.weight_scale"] = torch.full(
+        (fc_shape[0], 1), 2.0, dtype=torch.float32
+    )
+    save_file(released, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in released}}),
+        encoding="utf-8",
+    )
+    dsv4_weights.load_released_draft(
+        draft, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+    model = DSparkTrainingModel(
+        draft_model=draft,
+        block_size=4,
+        num_anchors=2,
+        l1_loss_alpha=0.0,
+        distribution_loss_impl="eager",
+    )
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+    loss_mask = torch.ones_like(input_ids, dtype=torch.float32)
+    hidden_states = [torch.randn(1, 6, 64), torch.randn(1, 6, 64)]
+
+    loss, *_rest, _diagnostics = model(
+        input_ids=input_ids,
+        hidden_states_list=hidden_states,
+        loss_mask=loss_mask,
+        lm_head_weight=torch.randn(128, 64),
+    )
+
+    assert torch.isfinite(loss)
+    loss.backward()
+    grad = draft.fc.weight.grad
+    assert grad is not None and torch.isfinite(grad).all()
 
 
 def test_dsv4_markov_head_biases_logits():
@@ -395,17 +1093,13 @@ def test_dsv4_l1_loss_uses_target_last_hidden_states():
 def test_dsv4_released_key_mapping():
     assert dsv4_weights.map_released_key("mtp.0.main_proj.weight") == "fc.weight"
     assert (
-        dsv4_weights.map_released_key("mtp.0.main_norm.weight")
-        == "hidden_norm.weight"
+        dsv4_weights.map_released_key("mtp.0.main_norm.weight") == "hidden_norm.weight"
     )
     assert (
         dsv4_weights.map_released_key("mtp.1.ffn.experts.3.w2.weight")
         == "layers.1.ffn.experts.w2_idx_3"
     )
-    assert (
-        dsv4_weights.map_released_key("mtp.2.hc_head_fn")
-        == "hc_head.hc_fn"
-    )
+    assert dsv4_weights.map_released_key("mtp.2.hc_head_fn") == "hc_head.hc_fn"
     assert dsv4_weights.map_released_key("layers.0.foo.weight") is None
     assert dsv4_weights.map_released_key("mtp.0.ffn.gate.weight") == (
         "layers.0.ffn.router.weight"
@@ -480,7 +1174,10 @@ def test_dsv4_config_maps_noise_token_to_mask_token():
     assert config.mask_token_id == 128799
 
 
-def test_dsv4_config_lifts_aux_hidden_state_layer_ids():
+@pytest.mark.parametrize(
+    "key", ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids")
+)
+def test_dsv4_config_lifts_output_indexed_layer_ids(key):
     config = DSV4DSparkConfig.from_dsv4_dspark_dict(
         {
             "architectures": ["DSV4DSparkDraftModel"],
@@ -488,10 +1185,32 @@ def test_dsv4_config_lifts_aux_hidden_state_layer_ids():
             "num_hidden_layers": 2,
             "num_attention_heads": 4,
             "vocab_size": 130000,
-            "aux_hidden_state_layer_ids": [41, 42, 43],
+            key: [41, 42, 43],
         }
     )
-    assert config.target_layer_ids == [41, 42, 43]
+    assert config.target_layer_ids == [40, 41, 42]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {
+            "target_layer_ids": [1, 5],
+            "eagle_aux_hidden_state_layer_ids": [3, 7],
+        },
+        {
+            "target_layer_ids": [1, 5],
+            "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+        },
+    ),
+)
+def test_dsv4_config_rejects_conflicting_layer_ids(overrides):
+    released = _released_dsv4_config_dict()
+    released.pop("dspark_target_layer_ids", None)
+    released.update(overrides)
+
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(released)
 
 
 def test_dsv4_fallback_config_requires_mask_token_id():
@@ -509,9 +1228,7 @@ def test_dsv4_normalize_applies_training_mask_token_id():
     backend = _backend(training)
     config = _tiny_dsv4_config(mask_token_id=127)
 
-    normalized = backend._normalize_dflash_config(
-        config, _target_hf_config(), None, ""
-    )
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.mask_token_id == 12345
 
@@ -735,9 +1452,7 @@ def test_dsv4_load_embedding_rejects_alias_with_distinct_shards(tmp_path, key):
 
 
 @pytest.mark.parametrize("key", ["embed.weight", "model.embed_tokens.weight"])
-def test_dsv4_load_embedding_accepts_alias_with_one_shard_across_indexes(
-    tmp_path, key
-):
+def test_dsv4_load_embedding_accepts_alias_with_one_shard_across_indexes(tmp_path, key):
     """Repeating an alias is fine when every index points at the same shard."""
 
     safetensors_torch = pytest.importorskip("safetensors.torch")
@@ -773,7 +1488,6 @@ def test_dsv4_training_cfg_view_maps_dspark_keys():
     assert view.get("mode") == "offline"
     # Missing dsv4 keys fall back to the shared spelling.
     assert view.get("dspark_missing_key", "default") == "default"
-
 
 
 def test_dsv4_standalone_export_writes_dsv4_dspark_config(tmp_path):
@@ -812,10 +1526,256 @@ def test_dsv4_standalone_export_writes_dsv4_dspark_config(tmp_path):
     assert runtime_config["speco_training_model_type"] == "dsv4_dspark"
     # Decoder ids [40, 41, 42] -> vLLM output ids [41, 42, 43].
     assert runtime_config["target_layer_ids"] == [40, 41, 42]
+    assert runtime_config["dspark_target_layer_ids"] == [40, 41, 42]
     assert runtime_config["eagle_aux_hidden_state_layer_ids"] == [41, 42, 43]
     # The DSV4 backbone knobs are exported under the ``dsv4_dspark_config`` child.
     assert runtime_config["dsv4_dspark_config"]["dsv4_num_heads"] == 4
     assert runtime_config["dsv4_dspark_config"]["target_layer_ids"] == [40, 41, 42]
+
+
+@pytest.mark.parametrize(
+    "source_layers",
+    (
+        {},
+        {"dspark_target_layer_ids": [0, 1]},
+    ),
+)
+def test_dsv4_standalone_export_syncs_top_level_dspark_target_layer_ids(
+    tmp_path, source_layers
+):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(
+        num_context_layers=2, target_layer_ids=[1, 5]
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v4",
+                "hidden_size": 64,
+                "num_hidden_layers": 8,
+                **source_layers,
+            }
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [1, 5]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["dspark_target_layer_ids"] == [1, 5]
+    assert runtime_config["target_layer_ids"] == [1, 5]
+    assert runtime_config["eagle_aux_hidden_state_layer_ids"] == [2, 6]
+
+
+def test_dsv4_standalone_export_syncs_effective_rope_overrides(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            rope_parameters={
+                "rope_theta": 1_000_000.0,
+                "rope_type": "yarn",
+                "factor": 8,
+                "original_max_position_embeddings": 32768,
+            },
+            dsv4_rope_theta=2_000_000.0,
+            dsv4_rope_factor=4,
+            dsv4_original_seq_len=1024,
+            dsv4_beta_fast=8,
+            dsv4_beta_slow=0.5,
+        )
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            _released_dsv4_config_dict(
+                rope_parameters={
+                    "rope_theta": 1_000_000.0,
+                    "rope_type": "yarn",
+                    "factor": 8,
+                    "original_max_position_embeddings": 32768,
+                },
+                dsv4_rope_theta=1_000_000.0,
+                dsv4_rope_factor=8,
+                dsv4_original_seq_len=32768,
+            )
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [6, 7]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["rope_theta"] == 2_000_000.0
+    for key in ("rope_parameters", "rope_scaling"):
+        scaling = runtime_config[key]
+        assert scaling["rope_type"] == "yarn"
+        assert scaling["factor"] == 4
+        assert scaling["original_max_position_embeddings"] == 1024
+        assert scaling["beta_fast"] == 8
+        assert scaling["beta_slow"] == 0.5
+    assert runtime_config["rope_parameters"]["rope_theta"] == 2_000_000.0
+    assert runtime_config["dsv4_rope_factor"] == 4
+    assert runtime_config["dsv4_dspark_config"]["dsv4_rope_factor"] == 4
+
+    reloaded = DSV4DSparkConfig.from_dsv4_dspark_dict(runtime_config)
+    assert reloaded.dsv4_rope_theta == 2_000_000.0
+    assert reloaded.dsv4_rope_factor == 4
+    assert reloaded.dsv4_original_seq_len == 1024
+    assert reloaded.dsv4_beta_fast == 8
+    assert reloaded.dsv4_beta_slow == 0.5
+
+
+def test_dsv4_standalone_export_rejects_nested_v5_main_compress_rope(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(
+        num_context_layers=2, target_layer_ids=[1, 5]
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            _released_dsv4_config_dict(
+                rope_parameters={
+                    "main": {"rope_type": "default", "rope_theta": 10000.0},
+                    "compress": {
+                        "rope_type": "yarn",
+                        "rope_theta": 1000000.0,
+                        "factor": 8,
+                        "original_max_position_embeddings": 32768,
+                    },
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [1, 5]},
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(ValueError, match="unsupported nested main/compress"):
+        _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+
+def test_dsv4_standalone_export_preserves_default_rope_type(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0}
+        )
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            _released_dsv4_config_dict(
+                rope_parameters={
+                    "rope_type": "yarn",
+                    "rope_theta": 1_000_000.0,
+                    "factor": 8,
+                    "original_max_position_embeddings": 32768,
+                    "mscale": 1.0,
+                    "mscale_all_dim": 1.0,
+                    "attention_factor": 1.0,
+                    "extrapolation_factor": 1.0,
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [6, 7]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert "rope_scaling" not in runtime_config
+    assert runtime_config["rope_parameters"] == {
+        "rope_type": "default",
+        "rope_theta": 1_000_000.0,
+    }
+    reloaded = DSV4DSparkConfig.from_dsv4_dspark_dict(runtime_config)
+    assert reloaded.dsv4_original_seq_len == 0
+    assert reloaded.dsv4_rope_factor == 1.0
 
 
 def test_dsv4_standalone_export_normalizes_null_norm_topk_prob(tmp_path):
@@ -833,9 +1793,7 @@ def test_dsv4_standalone_export_normalizes_null_norm_topk_prob(tmp_path):
     )
     source_dir = tmp_path / "source_dsv4"
     source_dir.mkdir()
-    (source_dir / "config.json").write_text(
-        json.dumps(raw_config), encoding="utf-8"
-    )
+    (source_dir / "config.json").write_text(json.dumps(raw_config), encoding="utf-8")
     trainer = SimpleNamespace(
         backend=SimpleNamespace(model_type="dsv4_dspark"),
         config=SimpleNamespace(
@@ -867,9 +1825,7 @@ def test_dsv4_standalone_export_fills_scoring_func_when_source_missing(tmp_path)
         _rewrite_standalone_block_runtime_config,
     )
 
-    config = _tiny_dsv4_config(
-        dsv4_score_func="sigmoid", norm_topk_prob=False
-    )
+    config = _tiny_dsv4_config(dsv4_score_func="sigmoid", norm_topk_prob=False)
     raw_config = config.to_dict()
     raw_config.pop("scoring_func", None)
     checkpoint_dir = tmp_path / "draft_step_5"
@@ -921,9 +1877,7 @@ def test_dsv4_standalone_export_uses_training_routing_settings(tmp_path, caplog)
     )
     source_dir = tmp_path / "source_dsv4"
     source_dir.mkdir()
-    (source_dir / "config.json").write_text(
-        json.dumps(source_config), encoding="utf-8"
-    )
+    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
     trainer = SimpleNamespace(
         backend=SimpleNamespace(model_type="dsv4_dspark"),
         config=SimpleNamespace(
@@ -969,9 +1923,7 @@ def test_dsv4_standalone_export_uses_training_norm_when_source_omits_it(tmp_path
     )
     source_dir = tmp_path / "source_dsv4"
     source_dir.mkdir()
-    (source_dir / "config.json").write_text(
-        json.dumps(source_config), encoding="utf-8"
-    )
+    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
     trainer = SimpleNamespace(
         backend=SimpleNamespace(model_type="dsv4_dspark"),
         config=SimpleNamespace(
@@ -1012,7 +1964,6 @@ def test_dsv4_confidence_head_detected_in_mtp_namespaced_state():
     model = DSV4DSparkDraftModel(normalized)
     assert model.confidence_head is not None
     assert model.confidence_head.proj.in_features == 64 + 8
-
 
 
 def test_dsv4_routed_expert_count_rejects_training_checkpoint_mismatch():
@@ -1112,7 +2063,7 @@ def test_dsv4_normalize_accepts_biasless_confidence_head():
     backend = _backend({"mode": "offline"})
     config = _tiny_dsv4_config(enable_confidence_head=False)
     # Released DSV4 confidence head has only the weight (no bias key).
-    state = {"mtp.2.confidence_head.proj.weight": torch.zeros(1, 64 + 8)}
+    state = {"mtp.1.confidence_head.proj.weight": torch.zeros(1, 64 + 8)}
 
     normalized = backend._normalize_dflash_config(
         config, _target_hf_config(), state, "checkpoint"
@@ -1121,6 +2072,63 @@ def test_dsv4_normalize_accepts_biasless_confidence_head():
     assert normalized.enable_confidence_head is True
     model = DSV4DSparkDraftModel(normalized)
     assert model.confidence_head is not None
+
+
+def test_dsv4_normalize_ignores_out_of_range_confidence_stage():
+    backend = _backend({"mode": "offline"})
+    config = _tiny_dsv4_config(enable_confidence_head=False)
+    state = {
+        "mtp.2.confidence_head.proj.weight": torch.zeros(1, 64),
+        "mtp.1.confidence_head.proj.weight": torch.zeros(1, 64 + 8),
+    }
+
+    normalized = backend._normalize_dflash_config(
+        config, _target_hf_config(), state, "checkpoint"
+    )
+
+    assert normalized.enable_confidence_head is True
+    assert normalized.confidence_head_with_markov is True
+    model = DSV4DSparkDraftModel(normalized)
+    assert model.confidence_head.proj.in_features == 64 + 8
+
+
+def test_dsv4_normalize_out_of_range_only_confidence_stage_is_ignored():
+    backend = _backend({"mode": "offline"})
+    config = _tiny_dsv4_config(enable_confidence_head=False)
+    state = {"mtp.2.confidence_head.proj.weight": torch.zeros(1, 64)}
+
+    normalized = backend._normalize_dflash_config(
+        config, _target_hf_config(), state, "checkpoint"
+    )
+
+    assert normalized.enable_confidence_head is False
+    assert DSV4DSparkDraftModel(normalized).confidence_head is None
+
+
+def test_dsv4_rebuild_freqs_preserves_device_index(monkeypatch):
+    import verl_speco.models.dsv4_dspark.modeling_dsv4_dspark as dsv4_modeling
+
+    calls = []
+
+    def fake_precompute(dim, seqlen, *args, **kwargs):
+        calls.append(kwargs.get("device", "cpu"))
+        return torch.complex(
+            torch.ones(seqlen, dim // 2), torch.zeros(seqlen, dim // 2)
+        )
+
+    monkeypatch.setattr(dsv4_modeling, "precompute_freqs_cis", fake_precompute)
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    calls.clear()
+    fake_self = SimpleNamespace(
+        _rope_dim=8,
+        backbone_cfg=model.backbone_cfg,
+        freqs_cis=SimpleNamespace(device=torch.device("cuda", 1)),
+    )
+
+    dsv4_modeling.DSV4DSparkDraftModel._rebuild_freqs(fake_self, 4)
+
+    assert calls == [torch.device("cuda", 1)]
+    assert tuple(fake_self.freqs_cis.shape) == (4, 4, 2)
 
 
 def test_dsv4_model_freqs_use_yarn_scaling():
@@ -1165,7 +2173,9 @@ def test_dsv4_rope_is_batch_invariant():
     ctx_feat = torch.randn(bsz, ctx, 64)
     draft_ids = torch.randint(0, 100, (bsz, n))
     # Distinct per-row draft positions (mirrors per-sample anchor sampling).
-    draft_pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [20, 21, 22, 23, 24, 25, 26, 27]])
+    draft_pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7], [20, 21, 22, 23, 24, 25, 26, 27]]
+    )
     ctx_pos = torch.arange(ctx).unsqueeze(0).expand(bsz, -1).contiguous()
     mask = torch.ones(bsz, 1, n, ctx + n, dtype=torch.bool)
 
@@ -1197,9 +2207,7 @@ def test_dsv4_router_init_is_non_degenerate():
     router = model.layers[0].ffn.router
     assert router.weight.std().item() > 0
     _, indices = router(torch.randn(256, 64))
-    assert set(indices.flatten().tolist()) == set(
-        range(router.n_routed_experts)
-    )
+    assert set(indices.flatten().tolist()) == set(range(router.n_routed_experts))
 
 
 def test_dsv4_build_model_wires_ce_target_source():
@@ -1218,3 +2226,616 @@ def test_dsv4_build_model_wires_ce_target_source():
 
     assert model.ce_target_source == "target_argmax"
     assert model.confidence_target_mode == "probabilistic"
+
+
+@pytest.mark.parametrize("skip_loading", [True, False])
+def test_dsv4_random_init_pins_global_seed(skip_loading, monkeypatch):
+    # Regression (P1-3): every path that constructs a randomly initialized
+    # draft model must be byte-identical across ranks with diverged ambient RNG
+    # states, whether explicit skip_loading or the no-checkpoint fallback path.
+    monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", lambda self, path: None)
+
+    def _build_with_dirty_rng(seed, draws):
+        backend = _backend(dict(_fallback_training_cfg()))
+        backend.config.rollout.drafter.model_path = ""
+        backend._get_target_hf_config = _target_hf_config
+        backend._build_target_lm_head = lambda *args, **kwargs: None
+        if skip_loading:
+            backend._skip_weight_loading = True
+        torch.manual_seed(seed)
+        torch.rand(draws)  # simulate rank-specific ambient RNG consumption
+        model, _ = backend.build_model()
+        return model
+
+    m1 = _build_with_dirty_rng(123, 777)
+    m2 = _build_with_dirty_rng(456, 13)
+    state1, state2 = m1.state_dict(), m2.state_dict()
+    assert set(state1) == set(state2) and state1
+    for key in state1:
+        torch.testing.assert_close(state1[key], state2[key], msg=key)
+
+
+@pytest.mark.parametrize("skip_loading", [True, False])
+def test_dsv4_random_init_restores_process_rng_state(skip_loading, monkeypatch):
+    monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", lambda self, path: None)
+    for seed in (123, 456):
+        training = dict(_fallback_training_cfg())
+        # Keep post-init target-head construction from consuming ambient RNG so
+        # the restored draft-init RNG state can be compared exactly.
+        training["ce_target_source"] = "target_argmax"
+        backend = _backend(training)
+        backend.config.rollout.drafter.model_path = ""
+        backend._get_target_hf_config = _target_hf_config
+        backend._build_target_lm_head = lambda *args, **kwargs: None
+        if skip_loading:
+            backend._skip_weight_loading = True
+        torch.manual_seed(seed)
+        torch.rand(777)
+        expected_state = torch.get_rng_state()
+        expected_next = torch.rand(5)
+        torch.set_rng_state(expected_state)
+
+        backend.build_model()
+
+        assert torch.initial_seed() == seed
+        assert torch.equal(torch.get_rng_state(), expected_state)
+        torch.testing.assert_close(torch.rand(5), expected_next)
+
+
+def test_dsv4_skip_loading_builds_real_head_for_confidence_only():
+    # Regression (P2-3): a random-init run with ONLY the confidence loss set
+    # still needs a real target head (the greedy confidence target reads
+    # target logits); an empty placeholder made the targets garbage.
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_confidence_loss_alpha"] = 0.2
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = ""
+    backend._get_target_hf_config = _target_hf_config
+    sentinel = object()
+    backend._build_target_lm_head = lambda *a, **k: sentinel
+    backend._skip_weight_loading = True
+
+    _model, _ = backend.build_model()
+
+    assert backend.target_lm_head is sentinel
+
+
+@pytest.mark.parametrize(
+    ("head_alpha", "loss_alpha", "expect_head", "expect_loss", "expect_target_hidden"),
+    [
+        (0.3, 0.0, True, False, False),
+        (0.0, 0.2, True, True, True),
+        (0.3, 0.2, True, True, True),
+        (0.0, 0.0, False, False, False),
+    ],
+)
+def test_dsv4_confidence_alpha_semantics(
+    head_alpha, loss_alpha, expect_head, expect_loss, expect_target_hidden
+):
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_confidence_head_alpha"] = head_alpha
+    training["dsv4_dspark_confidence_loss_alpha"] = loss_alpha
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = ""
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *a, **k: None
+    backend._skip_weight_loading = True
+
+    model, _ = backend.build_model()
+
+    assert (model.draft_model.confidence_head is not None) is expect_head
+    assert model.confidence_loss_enabled is expect_loss
+    assert backend._preprocess_requires_target_hidden(training) is expect_target_hidden
+    assert model.confidence_head_alpha == pytest.approx(
+        loss_alpha if expect_loss else 0.0
+    )
+    if expect_head:
+        assert (
+            model.draft_model.confidence_head.proj.weight.requires_grad is expect_loss
+        )
+
+
+def test_dsv4_confidence_loss_forward_backward_cpu():
+    model = _tiny_training_model(
+        config_overrides={"enable_confidence_head": True},
+        confidence_head_alpha=0.5,
+    )
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+    loss_mask = torch.ones_like(input_ids, dtype=torch.float32)
+    hidden_states = [torch.randn(1, 6, 64), torch.randn(1, 6, 64)]
+
+    loss, *_rest, diagnostics = model(
+        input_ids=input_ids,
+        hidden_states_list=hidden_states,
+        loss_mask=loss_mask,
+        lm_head_weight=torch.randn(128, 64),
+        target_last_hidden_states=torch.randn(1, 6, 64),
+    )
+
+    assert torch.isfinite(loss)
+    loss.backward()
+    grad = model.draft_model.confidence_head.proj.weight.grad
+    assert grad is not None and torch.isfinite(grad).all()
+    assert diagnostics["confidence_weighted_token_count"].item() > 0
+
+
+def test_dsv4_released_build_pins_unloaded_confidence_head_seed(tmp_path):
+    from safetensors.torch import save_file
+
+    base_model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    config_dict = _tiny_dsv4_config().to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    released = _released_full_state(base_model)
+    save_file(released, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in released}}),
+        encoding="utf-8",
+    )
+    training = dict(_fallback_training_cfg())
+    training["mode"] = "offline"
+    training["dsv4_dspark_confidence_head_alpha"] = 0.3
+
+    def _build(seed, draws):
+        backend = _backend(dict(training))
+        backend.config.rollout.drafter.model_path = str(tmp_path)
+        backend.config.model.path = str(tmp_path)
+        backend._get_target_hf_config = _target_hf_config
+        backend._build_target_lm_head = lambda *args, **kwargs: None
+        torch.manual_seed(seed)
+        torch.rand(draws)
+        model, _ = backend.build_model()
+        return model
+
+    m1 = _build(123, 777)
+    m2 = _build(456, 13)
+
+    assert m1.draft_model.confidence_head is not None
+    torch.testing.assert_close(
+        m1.draft_model.confidence_head.proj.weight,
+        m2.draft_model.confidence_head.proj.weight,
+    )
+
+
+@pytest.mark.parametrize(
+    ("stage0_shard", "stage1_shard"),
+    [
+        ("a.safetensors", "b.safetensors"),
+        ("b.safetensors", "a.safetensors"),
+    ],
+)
+def test_dsv4_build_model_uses_loader_selected_confidence_stage(
+    tmp_path, stage0_shard, stage1_shard
+):
+    from safetensors.torch import save_file
+
+    base_model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    config_dict = _tiny_dsv4_config().to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    w0 = torch.full((1, 64), 3.0)
+    w1 = torch.full((1, 64 + 8), 4.0)
+    released = _released_full_state(base_model)
+    released["mtp.0.confidence_head.proj.weight"] = w0
+    save_file(released, str(tmp_path / stage0_shard))
+    save_file(
+        {"mtp.1.confidence_head.proj.weight": w1},
+        str(tmp_path / stage1_shard),
+    )
+    weight_map = {key: stage0_shard for key in released}
+    weight_map["mtp.1.confidence_head.proj.weight"] = stage1_shard
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    draft_model = model.draft_model
+    assert draft_model.confidence_head is not None
+    assert draft_model.confidence_head.proj.in_features == 64 + 8
+    torch.testing.assert_close(draft_model.confidence_head.proj.weight, w1)
+
+
+def test_dsv4_build_model_rejects_unknown_weight_dtype(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    base_model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    config_dict = _tiny_dsv4_config().to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(
+        {
+            "embed.weight": base_model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": base_model.fc.weight.detach().clone(),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_weight_dtype"] = "flop16"
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    def _fail_construct(*args, **kwargs):
+        raise AssertionError("draft model was constructed before dtype validation")
+
+    monkeypatch.setattr(dsv4_backend, "DSV4DSparkDraftModel", _fail_construct)
+
+    with pytest.raises(ValueError, match="Unknown dsv4_dspark_weight_dtype"):
+        backend.build_model()
+
+
+@pytest.mark.parametrize(
+    ("stage0_shard", "stage1_shard"),
+    [
+        ("a.safetensors", "b.safetensors"),
+        ("b.safetensors", "a.safetensors"),
+    ],
+)
+def test_dsv4_build_model_uses_loader_selected_main_proj_stage(
+    tmp_path, stage0_shard, stage1_shard
+):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    # Let num_context_layers be inferred solely from main_proj, not from
+    # target_layer_ids, so the scan-order bug is observable.
+    config_dict.pop("target_layer_ids", None)
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    fc_stage0 = base_model.fc.weight.detach().clone()
+    fc_stage1 = torch.zeros(
+        (fc_stage0.shape[0], fc_stage0.shape[1] + base_config.target_hidden_size)
+    )
+    released = _released_full_state(base_model)
+    released["mtp.0.main_proj.weight"] = fc_stage0
+    save_file(released, str(tmp_path / stage0_shard))
+    save_file(
+        {"mtp.1.main_proj.weight": fc_stage1},
+        str(tmp_path / stage1_shard),
+    )
+    weight_map = {key: stage0_shard for key in released}
+    weight_map["mtp.1.main_proj.weight"] = stage1_shard
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_weight_dtype"] = "float32"
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    draft_model = model.draft_model
+    assert draft_model.config.num_context_layers == 2
+    torch.testing.assert_close(draft_model.fc.weight, fc_stage0)
+
+
+@pytest.mark.parametrize("prefix", ("", "draft_model."))
+def test_dsv4_non_mtp_checkpoint_infers_topology_from_metadata(tmp_path, prefix):
+    from safetensors.torch import save_file
+
+    config = _tiny_dsv4_config(enable_confidence_head=True)
+    base_model = DSV4DSparkDraftModel(config)
+    state = {
+        f"{prefix}{key}": tensor.detach().clone()
+        for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    for key in (
+        "target_layer_ids",
+        "num_context_layers",
+        "enable_confidence_head",
+        "confidence_head_alpha",
+        "confidence_head_with_markov",
+    ):
+        config_dict.pop(key, None)
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    draft = model.draft_model
+    assert draft.config.num_context_layers == 2
+    assert draft.confidence_head is not None
+    assert draft.confidence_head.proj.in_features == 64 + 8
+    torch.testing.assert_close(
+        draft.confidence_head.proj.weight,
+        base_model.confidence_head.proj.weight,
+    )
+
+
+def test_dsv4_non_mtp_indexed_bin_checkpoint_skips_metadata_safe_open(tmp_path):
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    torch.save(state, str(tmp_path / "pytorch_model-00001.bin"))
+    (tmp_path / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {key: "pytorch_model-00001.bin" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    assert model.draft_model.fc.weight.shape == base_model.fc.weight.shape
+
+
+def test_dsv4_confidence_head_policy_uses_dspark_fallback_keys():
+    training = {"dspark_confidence_head_alpha": 0.3}
+    backend = _backend(training)
+    drafter_config = _tiny_dsv4_config(enable_confidence_head=False)
+    drafter_config._source_checkpoint_config = {"enable_confidence_head": False}
+    declares, requests = backend._confidence_head_policy(drafter_config, training)
+    assert declares is False
+    assert requests is True
+
+
+def test_dsv4_load_draft_checkpoint_directly_enforces_non_mtp_validation():
+    backend = _backend(_fallback_training_cfg())
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    state = {key: tensor.detach().clone() for key, tensor in model.state_dict().items()}
+    state.pop("layers.0.attn.attn_sink")
+
+    with pytest.raises(ValueError, match="non-mtp checkpoint did not populate"):
+        backend._load_draft_checkpoint(model, "direct-call", normalized_state=state)
+
+
+def test_dsv4_temporary_rng_seed_restores_all_device_states(monkeypatch):
+    class _FakeDeviceAll:
+        def __init__(self):
+            self.states = [object(), object()]
+            self.restored = None
+
+        def get_rng_state_all(self):
+            return self.states
+
+        def set_rng_state_all(self, states):
+            self.restored = states
+
+    fake = _FakeDeviceAll()
+    monkeypatch.setattr(dsv4_backend, "get_device_name", lambda: "cuda")
+    monkeypatch.setattr(dsv4_backend, "get_torch_device", lambda: fake)
+    torch.manual_seed(999)
+    cpu_before = torch.get_rng_state()
+    with dsv4_backend._temporary_rng_seed():
+        assert torch.initial_seed() == 0xD5A4
+    assert torch.equal(torch.get_rng_state(), cpu_before)
+    assert fake.restored is fake.states
+
+
+def test_dsv4_temporary_rng_seed_falls_back_to_single_device(monkeypatch):
+    class _FakeDeviceSingle:
+        def __init__(self):
+            self.state = object()
+            self.restored = None
+
+        def get_rng_state_all(self):
+            raise AttributeError("get_rng_state_all unavailable")
+
+        def get_rng_state(self):
+            return self.state
+
+        def set_rng_state(self, state):
+            self.restored = state
+
+    fake = _FakeDeviceSingle()
+    monkeypatch.setattr(dsv4_backend, "get_device_name", lambda: "npu")
+    monkeypatch.setattr(dsv4_backend, "get_torch_device", lambda: fake)
+    torch.manual_seed(7)
+    cpu_before = torch.get_rng_state()
+    with dsv4_backend._temporary_rng_seed():
+        pass
+    assert torch.equal(torch.get_rng_state(), cpu_before)
+    assert fake.restored is fake.state
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    (
+        {"enable_confidence_head": True},
+        {"enable_confidence_head": None, "confidence_head_alpha": 1.0},
+    ),
+)
+def test_dsv4_released_build_rejects_declared_but_missing_confidence_head(
+    tmp_path, declaration
+):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+            **declaration,
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    released = _released_full_state(base_model)
+    save_file(released, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in released}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    with pytest.raises(ValueError, match="declares a confidence head"):
+        backend.build_model()
+
+
+def test_dsv4_non_mtp_build_rejects_incomplete_checkpoint(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    state.pop("layers.0.attn.attn_sink")
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    with pytest.raises(ValueError, match="non-mtp checkpoint did not populate"):
+        backend.build_model()
+
+
+def test_dsv4_non_mtp_build_rejects_declared_missing_confidence_head(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+            "enable_confidence_head": True,
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    with pytest.raises(ValueError, match="non-mtp checkpoint did not populate"):
+        backend.build_model()
+
+
+def test_dsv4_non_mtp_build_allows_explicit_fresh_confidence_head(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_confidence_head_alpha"] = 0.3
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    assert model.draft_model.confidence_head is not None
