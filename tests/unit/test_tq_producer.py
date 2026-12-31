@@ -2352,7 +2352,9 @@ def test_eagle3_filters_short_reference_and_fills_batch_budget(tmp_path, monkeyp
     entries = [ReadyEntry(item["key"], item["tag"]) for item in batches[0]]
     assert all(len(entry.tag["request"]["feature_positions"]) == 5 for entry in entries)
     batch = store.prepare_batch(entries, pin_memory=False)
-    assert batch["input_ids"].shape == (1, 6)
+    assert batch["input_ids"].shape == (2, 3)
+    assert batch["attention_mask"].tolist() == [[1, 1, 1], [1, 1, 1]]
+    assert batch["sample_lengths"].tolist() == [3, 3]
 
 
 def test_load_target_depth_prefers_local_config(tmp_path, monkeypatch):

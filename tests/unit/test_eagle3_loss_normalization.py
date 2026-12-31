@@ -411,6 +411,10 @@ def test_eagle3_resume_recipe_tracks_loss_normalization_and_decay():
     recipe = _standalone_recipe(config, None, algorithm="EAGLE3")
     assert recipe["settings"]["eagle3_loss_normalization"] == "local_mean"
     assert recipe["settings"]["eagle3_step_loss_decay"] == pytest.approx(0.8)
+    for algorithm in ("", "DSPARK"):
+        other = _standalone_recipe(config, None, algorithm=algorithm)
+        assert "eagle3_loss_normalization" not in other["settings"]
+        assert "eagle3_step_loss_decay" not in other["settings"]
     saved = {
         "optimizer_step": 3,
         "training_plan": {"recipe": recipe},

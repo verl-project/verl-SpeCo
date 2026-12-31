@@ -598,7 +598,7 @@ def _standalone_recipe(
     # The old trainer ignored these flags. Preserve its recipe when the new
     # defaults leave behavior unchanged, but fingerprint inherited opt-ins.
     family = algorithm.strip().upper()
-    if family and family != "EAGLE3":
+    if family != "EAGLE3":
         # These loss settings are EAGLE3-only; keep other algorithms' legacy
         # recipes identical when shared defaults gain new fields.
         selected.pop("eagle3_step_loss_decay", None)
