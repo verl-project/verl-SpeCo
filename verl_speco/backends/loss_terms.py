@@ -40,6 +40,7 @@ class LossTerm:
     numerator: torch.Tensor
     denominator: torch.Tensor
     weight: float
+    denominator_floor: float = LOSS_TERM_EPSILON
 
 
 def normalize_loss_terms(
@@ -69,11 +70,10 @@ def normalize_loss_terms(
             numerator = spec.numerator
             denominator = spec.denominator
             weight = spec.weight
+            denominator_floor = spec.denominator_floor
         elif isinstance(spec, Mapping):
             missing = [
-                key
-                for key in ("numerator", "denominator", "weight")
-                if key not in spec
+                key for key in ("numerator", "denominator", "weight") if key not in spec
             ]
             if missing:
                 raise ValueError(
@@ -82,6 +82,7 @@ def normalize_loss_terms(
             numerator = spec["numerator"]
             denominator = spec["denominator"]
             weight = spec["weight"]
+            denominator_floor = spec.get("denominator_floor", LOSS_TERM_EPSILON)
         else:
             raise TypeError(f"loss term {name!r} must be a mapping or LossTerm")
 
@@ -98,9 +99,11 @@ def normalize_loss_terms(
                     f"loss term {name!r} {field_name} must be a scalar tensor, "
                     f"got shape {tuple(value.shape)}"
                 )
-        if numerator.requires_grad and not numerator.is_floating_point():
+        if not numerator.is_floating_point():
+            raise ValueError(f"loss term {name!r} numerator must have a floating dtype")
+        if not denominator.is_floating_point():
             raise ValueError(
-                f"loss term {name!r} numerator must have a floating dtype"
+                f"loss term {name!r} denominator must have a floating dtype"
             )
         if denominator.requires_grad:
             raise ValueError(
@@ -117,6 +120,17 @@ def normalize_loss_terms(
             raise ValueError(
                 f"loss term {name!r} weight must be finite and non-negative"
             )
+        if isinstance(denominator_floor, bool) or not isinstance(
+            denominator_floor, (int, float)
+        ):
+            raise TypeError(
+                f"loss term {name!r} denominator_floor must be a real number"
+            )
+        denominator_floor = float(denominator_floor)
+        if not math.isfinite(denominator_floor) or denominator_floor < 0:
+            raise ValueError(
+                f"loss term {name!r} denominator_floor must be finite and non-negative"
+            )
 
         terms.append(
             LossTerm(
@@ -124,6 +138,7 @@ def normalize_loss_terms(
                 numerator=numerator.reshape(()),
                 denominator=denominator.detach().reshape(()),
                 weight=weight,
+                denominator_floor=denominator_floor,
             )
         )
     return tuple(terms)
@@ -135,9 +150,13 @@ def loss_term_statistics(terms: tuple[LossTerm, ...]) -> torch.Tensor:
     if not terms:
         raise ValueError("loss_term_statistics requires at least one loss term")
     device = terms[0].numerator.device
-    dtype = terms[0].numerator.dtype
+    if terms[0].denominator.device != device:
+        raise ValueError("all loss terms must share a device")
+    # Never reduce scalar statistics below float32: bf16/fp16 token masses
+    # lose integer precision before the gradient coefficient is formed.
+    dtype = torch.float32
     for term in terms:
-        if term.numerator.device != device:
+        if term.numerator.device != device or term.denominator.device != device:
             raise ValueError("all loss terms must share a device")
         dtype = torch.promote_types(dtype, term.numerator.dtype)
         dtype = torch.promote_types(dtype, term.denominator.dtype)
@@ -165,9 +184,12 @@ def split_global_loss_term_statistics(
     flattened = reduced_statistics.reshape(-1)
     result: dict[str, dict[str, torch.Tensor]] = {}
     for index, term in enumerate(terms):
+        denominator = flattened[2 * index + 1]
+        if term.denominator_floor > 0:
+            denominator = denominator.clamp_min(term.denominator_floor)
         result[term.name] = {
             "numerator": flattened[2 * index],
-            "denominator": flattened[2 * index + 1].clamp_min(LOSS_TERM_EPSILON),
+            "denominator": denominator,
         }
     return result
 

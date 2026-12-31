@@ -149,7 +149,9 @@ cross-rank global numerator and denominator over the SP/DP mesh. The trainer
 all-reduces the per-term statistics once per micro-batch, and gradient
 accumulation averages each micro-batch's globally normalized objective. This
 matches DeepSpec's per-term global denominator semantics; the standalone
-reference-part path keeps its existing two-pass scaling. VAT and Draft-OPD
+reference-part path uses the same global per-term denominators through its
+two-pass prepass scaling, and adaptive-hybrid LK uses the global acceptance
+mean when rank statistics are reduced by the trainer. VAT and Draft-OPD
 objectives retain their existing scaling. Loss curves from earlier releases
 used the CE token mass for every auxiliary term and are not directly
 comparable.

@@ -38,13 +38,8 @@ from standalone_test_utils import (  # noqa: E402
 )
 
 
-def _tiny_dspark_model(
-    *,
-    l1_loss_alpha: float = 0.5,
-    lk_loss_alpha: float = 0.3,
-    confidence_head_alpha: float = 0.4,
-) -> DSparkTrainingModel:
-    config = DSparkConfig(
+def _tiny_dspark_config(*, enable_confidence_head: bool = True) -> DSparkConfig:
+    return DSparkConfig(
         hidden_size=8,
         intermediate_size=16,
         num_hidden_layers=1,
@@ -60,9 +55,19 @@ def _tiny_dspark_model(
         mask_token_id=31,
         markov_rank=4,
         markov_head_type="vanilla",
-        enable_confidence_head=confidence_head_alpha > 0,
+        enable_confidence_head=enable_confidence_head,
         confidence_head_with_markov=True,
     )
+
+
+def _tiny_dspark_model(
+    *,
+    l1_loss_alpha: float = 0.5,
+    lk_loss_alpha: float = 0.3,
+    lk_loss_type: str = "alpha",
+    confidence_head_alpha: float = 0.4,
+) -> DSparkTrainingModel:
+    config = _tiny_dspark_config(enable_confidence_head=confidence_head_alpha > 0)
     return DSparkTrainingModel(
         draft_model=DSparkDraftModel(config),
         block_size=2,
@@ -71,7 +76,7 @@ def _tiny_dspark_model(
         ce_loss_alpha=0.6,
         l1_loss_alpha=l1_loss_alpha,
         lk_loss_alpha=lk_loss_alpha,
-        lk_loss_type="alpha",
+        lk_loss_type=lk_loss_type,
         confidence_head_alpha=confidence_head_alpha,
         per_position_loss_weight="fixed_exp_decay",
     )
@@ -90,9 +95,7 @@ def _tiny_batch(batch_size: int = 1) -> dict[str, torch.Tensor]:
         "loss_mask": loss_mask,
         "target_last_hidden_states": target_hidden,
         "preselected_anchor_positions": torch.tensor([[1, 3]]).repeat(batch_size, 1),
-        "preselected_anchor_keep_mask": torch.ones(
-            batch_size, 2, dtype=torch.bool
-        ),
+        "preselected_anchor_keep_mask": torch.ones(batch_size, 2, dtype=torch.bool),
     }
 
 
@@ -182,6 +185,89 @@ def test_loss_term_helpers_enforce_contract_and_scale_backward():
                 }
             }
         )
+    with pytest.raises(ValueError, match="floating dtype"):
+        loss_terms_mod.normalize_loss_terms(
+            {
+                "ce": {
+                    "numerator": torch.tensor(1),
+                    "denominator": torch.tensor(1.0),
+                    "weight": 1.0,
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="floating dtype"):
+        loss_terms_mod.normalize_loss_terms(
+            {
+                "ce": {
+                    "numerator": torch.tensor(1.0),
+                    "denominator": torch.tensor(1),
+                    "weight": 1.0,
+                }
+            }
+        )
+    bf16_terms = loss_terms_mod.normalize_loss_terms(
+        {
+            "ce": {
+                "numerator": torch.tensor(2.0, dtype=torch.bfloat16),
+                "denominator": torch.tensor(5.0, dtype=torch.bfloat16),
+                "weight": 1.0,
+            }
+        }
+    )
+    bf16_stats = loss_terms_mod.loss_term_statistics(bf16_terms)
+    assert bf16_stats.dtype == torch.float32
+    floor_terms = loss_terms_mod.normalize_loss_terms(
+        {
+            "ce": {
+                "numerator": torch.tensor(1.0),
+                "denominator": torch.tensor(1.0),
+                "weight": 1.0,
+                "denominator_floor": 0.0,
+            }
+        }
+    )
+    floor_stats = loss_terms_mod.split_global_loss_term_statistics(
+        floor_terms, torch.tensor([4.0, 1e-8])
+    )
+    assert floor_stats["ce"]["denominator"].item() == pytest.approx(1e-8)
+    default_stats = loss_terms_mod.split_global_loss_term_statistics(
+        terms, torch.tensor([4.0, 1e-8])
+    )
+    assert default_stats["ce"]["denominator"].item() == pytest.approx(1e-6)
+    with pytest.raises(ValueError, match="denominator_floor"):
+        loss_terms_mod.normalize_loss_terms(
+            {
+                "ce": {
+                    "numerator": torch.tensor(1.0),
+                    "denominator": torch.tensor(1.0),
+                    "weight": 1.0,
+                    "denominator_floor": -1.0,
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ce_loss_alpha", -0.1),
+        ("ce_loss_alpha", float("nan")),
+        ("l1_loss_alpha", float("inf")),
+        ("lk_loss_alpha", -1.0),
+        ("confidence_head_alpha", -0.5),
+    ],
+)
+def test_dspark_rejects_invalid_loss_alpha_at_init(field, value):
+    config = _tiny_dspark_config(enable_confidence_head=True)
+    kwargs = {
+        "ce_loss_alpha": 0.1,
+        "l1_loss_alpha": 0.0,
+        "lk_loss_alpha": 0.0,
+        "confidence_head_alpha": 0.0,
+    }
+    kwargs[field] = value
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        DSparkTrainingModel(draft_model=DSparkDraftModel(config), **kwargs)
 
 
 def test_dspark_exposes_per_term_local_sums_and_denominators():
@@ -239,6 +325,17 @@ def test_dspark_exposes_per_term_local_sums_and_denominators():
         atol=1e-6,
         rtol=1e-6,
     )
+    direct_diagnostics = model(
+        input_ids=batch["input_ids"],
+        hidden_states_list=batch["hidden_states"],
+        loss_mask=batch["loss_mask"],
+        lm_head_weight=header,
+        target_last_hidden_states=batch["target_last_hidden_states"],
+        preselected_anchor_positions=batch["preselected_anchor_positions"],
+        preselected_anchor_keep_mask=batch["preselected_anchor_keep_mask"],
+    )[-1]
+    assert "_loss_terms" not in direct_diagnostics
+    assert model._last_loss_terms is not None
 
 
 def test_dspark_empty_active_batch_keeps_all_term_keys():
@@ -259,6 +356,125 @@ def test_dspark_empty_active_batch_keeps_all_term_keys():
         assert term["numerator"].requires_grad
         assert float(term["denominator"]) == 0.0
     assert torch.isfinite(result["total_local_ploss"])
+
+
+def test_dspark_adaptive_hybrid_uses_global_reducer_statistics():
+    eta = 3.0
+    model = _tiny_dspark_model(
+        l1_loss_alpha=0.0,
+        lk_loss_alpha=1.0,
+        lk_loss_type="adaptive_hybrid",
+        confidence_head_alpha=0.0,
+    )
+    draft_probs = torch.tensor([[0.6, 0.1, 0.3], [0.2, 0.5, 0.3]], dtype=torch.float32)
+    target_probs = torch.tensor(
+        [[0.45, 0.4, 0.15], [0.1, 0.2, 0.7]], dtype=torch.float32
+    )
+    weights = torch.tensor([1.0, 2.0])
+    observed = {}
+
+    def reducer(stats):
+        observed["stats"] = stats.detach().clone()
+        return (
+            torch.stack(
+                [
+                    torch.tensor(1.5, dtype=stats.dtype),
+                    torch.tensor(2.0, dtype=stats.dtype),
+                ]
+            ),
+            2,
+        )
+
+    _, _, _, _, _, _, lk_sum, loss_den, _ = (
+        model._compute_distribution_losses_for_active(
+            active_hidden=torch.zeros(2, 3),
+            active_prev_tokens=torch.zeros(2, dtype=torch.long),
+            active_target_hidden=target_probs.log(),
+            active_weights=weights,
+            lm_head_weight=torch.eye(3),
+            active_draft_log_probs=draft_probs.log(),
+            loss_statistics_reducer=reducer,
+        )
+    )
+    acceptance = torch.minimum(draft_probs, target_probs).sum(dim=-1)
+    torch.testing.assert_close(observed["stats"][0], acceptance.sum())
+    torch.testing.assert_close(observed["stats"][1], torch.tensor(2.0))
+    forward_kl = (target_probs * (target_probs.log() - draft_probs.log())).sum(dim=-1)
+    tv = 1.0 - acceptance
+    global_weight = torch.exp(-eta * (torch.tensor(1.5) / 2.0))
+    expected = (
+        global_weight * (forward_kl * weights).sum()
+        + (1.0 - global_weight) * (tv * weights).sum()
+    )
+    torch.testing.assert_close(lk_sum, expected)
+    assert loss_den.item() == pytest.approx(weights.sum().item())
+
+
+def test_loss_term_backward_scales_p_weight_and_rejects_unsupported_weights(
+    monkeypatch,
+):
+    import verl_speco.trainer.base_trainer as trainer_module
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+
+    def make_trainer(kind):
+        model = torch.nn.Linear(2, 1, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.tensor([[0.3, -0.2]]))
+        trainer = make_cpu_trainer(model, lr=0.1, distributed=False)
+        trainer.optimizer = _ManualSGD(model.parameters(), lr=0.1)
+        trainer.rank = 0
+
+        def compute_loss(module, batch, _pad):
+            prediction = module(batch["x"]).float().squeeze(-1)
+            numerator = (prediction - batch["y"]).square().sum()
+            result = {
+                "total_local_vloss": numerator * 0,
+                "total_local_ploss": numerator * 0,
+                "local_num_tokens": torch.tensor(4.0),
+                "v_weight": 0.0,
+                "p_weight": 2.5,
+                "loss_terms": {
+                    "ce": {
+                        "numerator": numerator,
+                        "denominator": torch.tensor(4.0),
+                        "weight": 0.5,
+                    }
+                },
+            }
+            if kind == "v_weight":
+                result["v_weight"] = 1.0
+            elif kind == "lattice":
+                result["lattice_loss_sum"] = numerator
+                result["lattice_token_count"] = torch.tensor(4.0)
+            return result
+
+        trainer.backend = SimpleNamespace(
+            model_type="dspark",
+            compute_loss=compute_loss,
+            enable_standalone_training_metrics=False,
+        )
+        return model, trainer
+
+    x = torch.tensor([[1.0, 2.0], [-1.0, 0.5]])
+    y = torch.tensor([0.5, -0.25])
+    batch = {"x": x, "y": y, "_speco_sample_count": 1}
+    model, trainer = make_trainer("ok")
+    weight_ref = model.weight.detach().clone().requires_grad_(True)
+    prediction = (x @ weight_ref.T).squeeze(-1)
+    reference = 2.5 * 0.5 * ((prediction - y).square().sum() / 4.0)
+    reference.backward()
+    expected = model.weight.detach() - 0.1 * weight_ref.grad
+    assert asyncio.run(trainer._training_step_on_batch(batch, 0))
+    torch.testing.assert_close(model.weight, expected, atol=1e-5, rtol=1e-5)
+
+    for kind, message in (
+        ("v_weight", "nonzero v_weight"),
+        ("lattice", "lattice losses"),
+    ):
+        _, trainer = make_trainer(kind)
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(trainer._training_step_on_batch(batch, 0))
 
 
 def _gloo_term_accumulation_worker(rank, port, results):
@@ -352,8 +568,12 @@ def _gloo_term_accumulation_worker(rank, port, results):
             for worker in range(2):
                 batch = make_batch(worker, micro)
                 prediction = (batch["x"] @ reference_weight.T).squeeze(-1)
-                ce_num = ce_num + ((prediction - batch["y"]).square() * batch["ce_w"]).sum()
-                l1_num = l1_num + ((prediction - batch["z"]).square() * batch["l1_w"]).sum()
+                ce_num = (
+                    ce_num + ((prediction - batch["y"]).square() * batch["ce_w"]).sum()
+                )
+                l1_num = (
+                    l1_num + ((prediction - batch["z"]).square() * batch["l1_w"]).sum()
+                )
                 ce_den = ce_den + float(batch["ce_den"])
                 l1_den = l1_den + float(batch["l1_den"])
             reference_loss = reference_loss + (
@@ -361,9 +581,7 @@ def _gloo_term_accumulation_worker(rank, port, results):
             )
         reference_loss = reference_loss / 2.0
         reference_loss.backward()
-        expected = (
-            reference_weight.detach() - lr * reference_weight.grad
-        )
+        expected = reference_weight.detach() - lr * reference_weight.grad
         results.put(
             (
                 rank,
@@ -373,7 +591,9 @@ def _gloo_term_accumulation_worker(rank, port, results):
         )
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo is unavailable")
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
+)
 def test_loss_term_contract_accumulation_matches_deepspec_microbatch_mean():
     rows = collect_gloo_workers(
         _gloo_term_accumulation_worker,
@@ -403,7 +623,7 @@ def _gloo_dspark_global_denominators_worker(rank, port, results):
         DSparkDraftModel.predict_confidence = with_invalid_rows
         try:
             torch.manual_seed(55)
-            model = _tiny_dspark_model()
+            model = _tiny_dspark_model(lk_loss_type="adaptive_hybrid")
             torch.manual_seed(56)
             head = torch.randn(32, 8)
             backend = dspark_reference_backend(head)
@@ -438,9 +658,7 @@ def _gloo_dspark_global_denominators_worker(rank, port, results):
             target_hidden = torch.randn(2, 6, 8)
             target_hidden[0, 1] = float("nan")
             full_batch = {
-                "input_ids": torch.tensor(
-                    [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]
-                ),
+                "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]),
                 "hidden_states": hidden_states,
                 "loss_mask": torch.ones(2, 6),
                 "target_last_hidden_states": target_hidden,
@@ -451,9 +669,7 @@ def _gloo_dspark_global_denominators_worker(rank, port, results):
             }
 
             reference_model = deepcopy(model)
-            reference_result = backend.compute_loss(
-                reference_model, full_batch, 0
-            )
+            reference_result = backend.compute_loss(reference_model, full_batch, 0)
             reference_terms = {
                 name: (
                     float(term["numerator"].detach()),
@@ -468,8 +684,7 @@ def _gloo_dspark_global_denominators_worker(rank, port, results):
             _manual_sgd_update(reference_model.parameters(), lr=0.05)
 
             local_batch = {
-                key: value[rank : rank + 1].clone()
-                for key, value in full_batch.items()
+                key: value[rank : rank + 1].clone() for key, value in full_batch.items()
             }
             wrapped = torch.nn.parallel.DistributedDataParallel(
                 model, find_unused_parameters=True
@@ -502,7 +717,9 @@ def _gloo_dspark_global_denominators_worker(rank, port, results):
             DSparkDraftModel.predict_confidence = predict
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo is unavailable")
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
+)
 def test_dspark_two_rank_global_denominators_match_single_batch_reference():
     rows = collect_gloo_workers(
         _gloo_dspark_global_denominators_worker,

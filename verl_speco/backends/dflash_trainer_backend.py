@@ -159,6 +159,14 @@ class DFlashTrainingModel(nn.Module):
         self.sampled_ce_negatives = max(int(sampled_ce_negatives), 0)
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.lk_loss_alpha = float(lk_loss_alpha)
+        for name, value in (
+            ("ce_loss_alpha", self.ce_loss_alpha),
+            ("lk_loss_alpha", self.lk_loss_alpha),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"{name} must be finite and non-negative, got {value!r}"
+                )
         self.per_position_loss_weight = (
             str(per_position_loss_weight or "fixed_exp_decay").strip().lower()
         )

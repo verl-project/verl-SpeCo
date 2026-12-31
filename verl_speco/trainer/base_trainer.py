@@ -1956,9 +1956,13 @@ class DrafterBaseTrainer:
         return self._last_step_metrics
 
     def _reduce_standalone_step_statistics(
-        self, loss_dict: dict[str, Any], *, check_grad_graph: bool = False
+        self,
+        loss_dict: dict[str, Any],
+        *,
+        check_grad_graph: bool = False,
+        extra_statistics: Optional[torch.Tensor] = None,
     ):
-        loss_values = [
+        base_values = [
             loss_dict[name].detach()
             for name in (
                 "total_local_vloss",
@@ -1966,15 +1970,31 @@ class DrafterBaseTrainer:
                 "local_num_tokens",
             )
         ]
+        extra_count = 0
+        extra = None
+        if extra_statistics is not None:
+            extra = extra_statistics.detach().reshape(-1)
+            dtype = extra.dtype
+            for value in base_values:
+                dtype = torch.promote_types(dtype, value.dtype)
+            base_values = [
+                value.to(device=extra.device, dtype=dtype) for value in base_values
+            ]
+            extra = extra.to(dtype=dtype)
+            extra_count = int(extra.numel())
+        value_list = list(base_values)
+        if extra is not None:
+            value_list.extend(extra.unbind())
         if check_grad_graph:
             local_graph = (
                 loss_dict["v_weight"] * loss_dict["total_local_vloss"]
                 + loss_dict["p_weight"] * loss_dict["total_local_ploss"]
             )
-            loss_values.append(
-                loss_values[2].new_tensor(float(not local_graph.requires_grad))
+            value_list.append(
+                value_list[2].new_tensor(float(not local_graph.requires_grad))
             )
-        loss_values = torch.stack(loss_values)
+        loss_values = torch.stack(value_list)
+        loss_value_count = int(loss_values.numel())
         keys, diagnostics = self._pack_training_diagnostics(loss_dict)
         if (
             diagnostics is None
@@ -1983,21 +2003,22 @@ class DrafterBaseTrainer:
         ):
             # Preserve the previous precision and behavior for uncommon dtypes.
             self._record_dflash_training_metrics(loss_dict)
-            if not check_grad_graph:
-                return self._reduce_loss_metrics(*loss_values.unbind())
             reduced, world_size = self._reduce_loss_statistics(loss_values)
         else:
             reduced, world_size = self._reduce_loss_statistics(
                 torch.cat([loss_values, diagnostics])
             )
             self._training_metric_steps += 1
-            diagnostic_values = reduced[len(loss_values) :].cpu().tolist()
+            diagnostic_values = reduced[loss_value_count:].cpu().tolist()
             self._accumulate_training_diagnostics(keys, diagnostic_values)
             self._last_step_metrics = self._summarize_step_metrics(
                 keys, diagnostic_values
             )
         if check_grad_graph:
-            self._standalone_missing_grad_graph = bool(reduced[3].item())
+            self._standalone_missing_grad_graph = bool(reduced[3 + extra_count].item())
+        self._last_reduction_extra_statistics = (
+            reduced[3 : 3 + extra_count] if extra_count else None
+        )
         return reduced[0], reduced[1], reduced[2], world_size
 
     def _get_sp_group(self):
@@ -8961,6 +8982,7 @@ class DrafterBaseTrainer:
         l_n: torch.Tensor,
         *,
         check_grad_graph: bool = False,
+        extra_statistics: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """All-reduce detached loss/token sums across the SP/DP groups.
 
@@ -8970,15 +8992,28 @@ class DrafterBaseTrainer:
         the same ranks.
         """
         values = [l_v.detach(), l_p.detach(), l_n.detach()]
+        extra_count = 0
+        if extra_statistics is not None:
+            extra = extra_statistics.detach().reshape(-1)
+            dtype = extra.dtype
+            for value in values:
+                dtype = torch.promote_types(dtype, value.dtype)
+            values = [value.to(device=extra.device, dtype=dtype) for value in values]
+            extra = extra.to(dtype=dtype)
+            extra_count = int(extra.numel())
+            values.extend(extra.unbind())
         if check_grad_graph:
             values.append(
-                l_n.detach().new_tensor(
+                values[2].new_tensor(
                     float(not (l_v.requires_grad or l_p.requires_grad))
                 )
             )
         metrics, world_size = self._reduce_loss_statistics(torch.stack(values))
         if check_grad_graph:
-            self._standalone_missing_grad_graph = bool(metrics[3].item())
+            self._standalone_missing_grad_graph = bool(metrics[3 + extra_count].item())
+        self._last_reduction_extra_statistics = (
+            metrics[3 : 3 + extra_count] if extra_count else None
+        )
         return metrics[0], metrics[1], metrics[2], world_size
 
     def _reduce_loss_statistics(
@@ -9044,7 +9079,9 @@ class DrafterBaseTrainer:
             and accumulation_steps != 1
         ):
             raise ValueError("LiLiCorr requires one optimizer step per scheduled batch")
-        allow_zero_accumulation = batch.get("_speco_allow_zero_accumulation") is True
+        allow_zero_accumulation: bool = (
+            batch.get("_speco_allow_zero_accumulation") is True
+        )
         if accumulation_index == 0:
             self.optimizer.zero_grad(set_to_none=True)
             self._current_accumulation_valid_tokens = 0.0
@@ -9054,8 +9091,8 @@ class DrafterBaseTrainer:
             self._current_accumulation_term_loss_sum = 0.0
             if history and self._is_checkpoint_leader():
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
-        sample_count = int(batch.get("_speco_sample_count", 0) or 0)
-        sample_ids = batch.get("_speco_sample_ids", ())
+        sample_count: int = int(batch.get("_speco_sample_count", 0) or 0)
+        sample_ids: Any = batch.get("_speco_sample_ids", ())
         dspine_window = self.backend.model_type == "dspine" and accumulation_steps > 1
         if dspine_window:
             if accumulation_index == 0:
@@ -9079,7 +9116,7 @@ class DrafterBaseTrainer:
                         )
                         or 0
                     )
-                    loss_batch = {
+                    loss_batch: dict[str, Any] = {
                         key: value
                         for key, value in batch.items()
                         if not key.startswith("_speco_")
@@ -9095,9 +9132,22 @@ class DrafterBaseTrainer:
                         loss_options = self.backend.window_loss_options(
                             batch, accumulation_steps, self._reduce_loss_statistics
                         )
-                    loss_dict = self.backend.compute_loss(
-                        self.model, loss_batch, pad_size, **loss_options
-                    )
+                    reducer = getattr(self, "_reduce_loss_statistics", None)
+                    if reducer is not None:
+                        setattr(self.backend, "_loss_statistics_reducer", reducer)
+                        setattr(
+                            self.backend,
+                            "_loss_statistics_zero",
+                            bool(padding_batch),
+                        )
+                    try:
+                        loss_dict = self.backend.compute_loss(
+                            self.model, loss_batch, pad_size, **loss_options
+                        )
+                    finally:
+                        if reducer is not None:
+                            setattr(self.backend, "_loss_statistics_reducer", None)
+                            setattr(self.backend, "_loss_statistics_zero", False)
             l_v = loss_dict["total_local_vloss"]
             l_p = loss_dict["total_local_ploss"]
             l_n = loss_dict["local_num_tokens"]
@@ -9105,7 +9155,7 @@ class DrafterBaseTrainer:
                 # Keep the backward graph on ranks with fewer teacher revisions.
                 l_v, l_p, l_n = l_v * 0, l_p * 0, l_n * 0
             elif history_sample_ids is not None and float(l_n.detach().item()) > 0:
-                ids = batch.get("_speco_sample_ids", ())
+                ids: Any = batch.get("_speco_sample_ids", ())
                 indices = loss_dict["active_sample_indices"].tolist()
                 if any(index < 0 or index >= len(ids) for index in indices):
                     raise IndexError(
@@ -9147,75 +9197,108 @@ class DrafterBaseTrainer:
 
         # Reduce scalar loss statistics once across SP/DP groups.
         reduce_ts = training_stage_clock(self)
-        graph_options = (
+        graph_options: dict[str, Any] = (
             {"check_grad_graph": True}
             if getattr(self, "_standalone_validate_grad_graph", False)
             else {}
         )
-        if getattr(self, "combine_standalone_metrics", False):
-            statistics = self._reduce_standalone_step_statistics(
-                loss_dict, **graph_options
-            )
-            step_accuracy = getattr(self, "_last_step_metrics", None) or {}
-        else:
-            statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
-        global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
-
-        loss_terms = ()
+        check_grad_graph = bool(graph_options)
+        loss_terms: tuple[Any, ...] = ()
         global_term_stats: dict[str, dict[str, torch.Tensor]] = {}
-        term_loss = None
+        term_loss: Optional[torch.Tensor] = None
         term_based = False
-        raw_loss_terms = (
-            None
-            if batch.get("_speco_reference_parts") is True
-            else loss_dict.get("loss_terms")
+        extra_statistics: Optional[torch.Tensor] = None
+        term_statistics_count = 0
+        reference_parts_legacy = (
+            batch.get("_speco_reference_parts") is True
+            and "preselected_loss_term_denominators" not in batch
         )
+        raw_loss_terms = None if reference_parts_legacy else loss_dict.get("loss_terms")
         if raw_loss_terms is not None:
             from verl_speco.backends.loss_terms import (
-                global_loss_term_objective,
                 loss_term_statistics,
                 normalize_loss_terms,
-                split_global_loss_term_statistics,
             )
 
             loss_terms = normalize_loss_terms(raw_loss_terms)
             if not loss_terms:
                 raise ValueError("loss_terms must contain at least one term")
-            term_statistics = loss_term_statistics(loss_terms)
-            if padding_batch:
-                term_statistics = torch.zeros_like(term_statistics)
-            check_term_grad_graph = bool(graph_options)
-            if check_term_grad_graph:
-                local_term_graph_missing = not any(
-                    term.numerator.requires_grad for term in loss_terms
-                )
-                term_statistics = torch.cat(
+            base_term_statistics = loss_term_statistics(loss_terms)
+            term_statistics_count = int(base_term_statistics.numel())
+            reduced_local_stats = (
+                torch.zeros_like(base_term_statistics)
+                if padding_batch
+                else base_term_statistics
+            )
+            if check_grad_graph:
+                missing_flags = torch.stack(
                     [
-                        term_statistics.reshape(-1),
-                        term_statistics.new_tensor(
-                            [float(local_term_graph_missing)]
-                        ),
+                        (
+                            (term.denominator.detach() > 0)
+                            & torch.tensor(
+                                term.weight > 0 and not term.numerator.requires_grad,
+                                dtype=torch.bool,
+                                device=base_term_statistics.device,
+                            )
+                        ).to(dtype=base_term_statistics.dtype)
+                        for term in loss_terms
                     ]
                 )
-            reduced_term_statistics, term_world_size = self._reduce_loss_statistics(
-                term_statistics
-            )
-            if term_world_size != reduce_world_size:
-                raise RuntimeError(
-                    "loss-term reduction world size differs from loss statistics"
+                extra_statistics = torch.cat([reduced_local_stats, missing_flags])
+            else:
+                extra_statistics = reduced_local_stats
+            term_based = True
+
+        self._last_reduction_extra_statistics = None
+        if getattr(self, "combine_standalone_metrics", False):
+            if extra_statistics is not None:
+                statistics = self._reduce_standalone_step_statistics(
+                    loss_dict,
+                    **graph_options,
+                    extra_statistics=extra_statistics,
                 )
-            if check_term_grad_graph:
-                term_graph_missing = bool(reduced_term_statistics[-1].item())
+            else:
+                statistics = self._reduce_standalone_step_statistics(
+                    loss_dict, **graph_options
+                )
+            step_accuracy = getattr(self, "_last_step_metrics", None) or {}
+        else:
+            if extra_statistics is not None:
+                statistics = self._reduce_loss_metrics(
+                    l_v,
+                    l_p,
+                    l_n,
+                    **graph_options,
+                    extra_statistics=extra_statistics,
+                )
+            else:
+                statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
+        global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+        reduced_extra = getattr(self, "_last_reduction_extra_statistics", None)
+        if term_based:
+            from verl_speco.backends.loss_terms import (
+                global_loss_term_objective,
+                split_global_loss_term_statistics,
+            )
+
+            if (
+                not torch.is_tensor(reduced_extra)
+                or reduced_extra.numel() < term_statistics_count
+            ):
+                raise RuntimeError("loss-term statistics were not reduced")
+            reduced_term_statistics = reduced_extra[:term_statistics_count]
+            if check_grad_graph:
+                term_graph_missing = bool(
+                    reduced_extra[term_statistics_count:].gt(0).any().item()
+                )
                 self._standalone_missing_grad_graph = bool(
                     getattr(self, "_standalone_missing_grad_graph", False)
                     or term_graph_missing
                 )
-                reduced_term_statistics = reduced_term_statistics[:-1]
             global_term_stats = split_global_loss_term_statistics(
                 loss_terms, reduced_term_statistics
             )
             term_loss = global_loss_term_objective(loss_terms, global_term_stats)
-            term_based = True
 
         current_term_based = getattr(self, "_current_accumulation_term_based", None)
         if current_term_based is None:
@@ -9262,6 +9345,7 @@ class DrafterBaseTrainer:
             global_ploss.detach().float().item()
         )
         if term_based:
+            assert term_loss is not None
             self._current_accumulation_term_loss_sum = float(
                 getattr(self, "_current_accumulation_term_loss_sum", 0.0)
                 + term_loss.detach().float().item()
@@ -9271,6 +9355,7 @@ class DrafterBaseTrainer:
         vloss = global_vloss / denom
         ploss = global_ploss / denom
         if term_based:
+            assert term_loss is not None
             ploss = term_loss
 
         # Global token-mean loss, identical on every rank; used for guards and logging.
@@ -9331,6 +9416,14 @@ class DrafterBaseTrainer:
         # by the combined valid-token count immediately before optimizer.step.
         local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
         if term_based:
+            if float(loss_dict["v_weight"]) != 0.0:
+                raise ValueError(
+                    "loss_terms backends do not support a nonzero v_weight"
+                )
+            if local_lattice_loss is not None:
+                raise ValueError(
+                    "loss_terms backends do not support separate lattice losses"
+                )
             from verl_speco.backends.loss_terms import local_loss_term_backward
 
             local_loss = local_loss_term_backward(
@@ -9342,8 +9435,7 @@ class DrafterBaseTrainer:
                 else 1.0,
                 zero=padding_batch,
             )
-            if local_lattice_loss is not None:
-                local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
+            local_loss = local_loss * float(loss_dict["p_weight"])
         else:
             # DSpark already normalizes its component losses before producing the
             # rank-local objective. Preserve that objective and weight it by the

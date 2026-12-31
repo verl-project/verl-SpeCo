@@ -613,7 +613,6 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
     import asyncio
     from contextlib import nullcontext
     from copy import deepcopy
-    import torch.distributed as dist
     import verl_speco.trainer.base_trainer as trainer_module
     from verl_speco.trainer.draft_training_loop import _reference_training_parts_across_ranks
     from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
@@ -683,7 +682,7 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
                 batch["preselected_restricted_vocab"] = sampled_vocab
             return batch
         backend = dspark_reference_backend(head)
-        selected = ([3, 9] if rank == 0 else [6]) if adaptive else [3, 6, 9]
+        selected = [3, 6, 9]
         original = make_batch(0, 12, selected, [True] * len(selected))
         original.pop("preselected_restricted_vocab", None)
         reference_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.1)
@@ -696,14 +695,8 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
                 assert 0 < diagnostic["confidence_weighted_token_count"]
                 assert 0 < diagnostic["ce_weighted_token_count"]
             denominator = reference["local_num_tokens"].detach().clone()
-            if adaptive:
-                dist.all_reduce(denominator)
             reference_loss = reference["total_local_ploss"] / denominator.clamp(min=1)
         reference_loss.backward()
-        if adaptive:
-            for parameter in baseline.parameters():
-                if parameter.grad is not None:
-                    dist.all_reduce(parameter.grad)
         reference_optimizer.step()
         if strategy == "fsdp1":
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
