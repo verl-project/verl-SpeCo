@@ -21,11 +21,14 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
 from omegaconf import OmegaConf
 
-from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+from verl_speco.trainer.base_trainer import (
+    DrafterBaseTrainer,
+    _module_has_mixed_requires_grad,
+)
 from verl_speco.trainer.data_buffer import DataBuffer
 from verl_speco.workers.speco_worker import SpecoWorker
 
@@ -916,6 +919,19 @@ def test_base_trainer_orig_params_override_is_replica_local_bubble_only() -> Non
     trainer.training_device_mesh = None
     trainer.training_process_group = None
     assert not trainer._replica_local_bubble_fsdp_requires_orig_params()
+
+
+def test_module_has_mixed_requires_grad_detects_frozen_target_head() -> None:
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    assert not _module_has_mixed_requires_grad(model)
+
+    model[1].weight.requires_grad_(False)
+    model[1].bias.requires_grad_(False)
+    assert _module_has_mixed_requires_grad(model)
+
+    model[0].weight.requires_grad_(False)
+    model[0].bias.requires_grad_(False)
+    assert not _module_has_mixed_requires_grad(model)
 
 
 def test_training_data_status_can_pin_an_older_target_version() -> None:
