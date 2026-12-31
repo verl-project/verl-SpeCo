@@ -350,6 +350,8 @@ actor_rollout_ref:
         npu_publish_numpy_transport: false
         draft_update_shm_ack_timeout_s: null
         draft_update_weights_bucket_megabytes: null
+        # Use at most one pinned staging bucket per active CUDA draft send.
+        draft_update_pin_cpu_weights: false
         draft_update_pause_generation: true
         draft_update_flush_before: true
         draft_update_flush_after: true

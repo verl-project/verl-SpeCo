@@ -5796,6 +5796,44 @@ def _draft_zmq_handle_from_base(zmq_handle: str) -> str:
     return f"{zmq_handle}-draft"
 
 
+def _stage_draft_weights(weights, capacity):
+    """Stage a streaming CPU payload without modifying the upstream sender."""
+    import torch
+
+    slab = None
+    offset = 0
+    for name, tensor in weights:
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device.type != "cpu"
+            or tensor.layout != torch.strided
+            or not tensor.nbytes
+            or tensor.nbytes > capacity
+            or tensor.is_pinned()
+        ):
+            yield name, tensor
+            continue
+        if slab is None:
+            try:
+                slab = torch.empty(capacity, dtype=torch.uint8, pin_memory=True)
+            except RuntimeError:
+                logger.warning("Pinned draft allocation failed, using pageable weights")
+                yield name, tensor
+                yield from weights
+                return
+        alignment = tensor.element_size()
+        offset += (-offset) % alignment
+        if offset + tensor.nbytes > capacity:
+            # The sender may request the next tensor BEFORE flushing the
+            # preceding bucket. Fence its copies before overwriting the slab.
+            torch.cuda.current_stream().synchronize()
+            offset = 0
+        staged = slab[offset : offset + tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+        staged.copy_(tensor.detach())
+        offset += tensor.nbytes
+        yield name, staged
+
+
 def _named_weight_iter(weights: Any) -> Iterable[tuple[str, Any]]:
     if hasattr(weights, "items"):
         return weights.items()
@@ -6140,7 +6178,13 @@ async def speco_vllm_update_draft_weights(
                 bucket_size_mb=int(bucket_mb),
                 use_shm=use_shm,
             )
-            await sender.async_send_weights(_named_weight_iter(weights))
+            named_weights = _named_weight_iter(weights)
+            if not use_shm and training_cfg.get("draft_update_pin_cpu_weights", False):
+                import torch
+
+                if torch.cuda.is_available() and not hasattr(named_weights, "__aiter__"):
+                    named_weights = _stage_draft_weights(iter(named_weights), int(bucket_mb) << 20)
+            await sender.async_send_weights(named_weights)
 
         phase_times["send_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
