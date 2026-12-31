@@ -336,3 +336,24 @@ def test_dspark_specopd_launch_defaults_to_pure_tv():
     assert spec.enable and spec.objective == "tv"
     assert not training.drafter_opd.enable
     assert specopd_loss_weights(training, "DSPARK") == (1.0, 0.0)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("objective", ["e2e_tv", "tv", "l1"])
+def test_new_and_legacy_specopd_pass_the_same_startup_contract(legacy, objective):
+    cfg = config()
+    training = cfg["actor_rollout_ref"]["rollout"]["drafter"]["training"]
+    options = {"objective": objective, "anchor_count": 32}
+    if legacy:
+        training["specopd"] = {"enable": True, **options}
+    else:
+        training.pop("specopd")
+        training["rollout_feedback"] = {"mode": "specopd", "specopd": options}
+    result = validate_specopd_config(cfg)
+    assert result.enable and result.objective == objective
+    assert result.anchor_count == 32 and result.random_anchor_count == 8
+    assert result.max_branches_per_request == 24
+    assert result.first_reject_weight == 2.0
+    cfg["trainer"]["use_v1"] = False
+    with pytest.raises(ValueError, match="trainer.use_v1=true"):
+        validate_specopd_config(cfg)

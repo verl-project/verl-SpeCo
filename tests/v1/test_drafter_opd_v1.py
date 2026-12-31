@@ -49,9 +49,9 @@ def config():
                             "collect_hidden_states_from_old_logprob": True,
                             "hidden_state_window_tokens_per_sample": 2,
                             "publish_async": False,
-                            "drafter_opd": {
-                                "enable": True,
-                                "capture_verify_trace": True,
+                            "rollout_feedback": {
+                                "mode": "opd",
+                                "capture": True,
                             },
                         },
                     },
@@ -75,9 +75,9 @@ def config():
             "enable_drafter_training=true",
         ),
         (
-            "actor_rollout_ref.rollout.drafter.training.drafter_opd.capture_verify_trace",
+            "actor_rollout_ref.rollout.drafter.training.rollout_feedback.capture",
             False,
-            "capture_verify_trace=true",
+            "capture=true",
         ),
         (
             "actor_rollout_ref.rollout.drafter.speculative_algorithm",
@@ -102,12 +102,12 @@ def config():
         ),
         ("trainer.v1.sync.parameter_sync_step", 2, "parameter_sync_step=1"),
         (
-            "actor_rollout_ref.rollout.drafter.training.drafter_opd.max_policy_staleness",
+            "actor_rollout_ref.rollout.drafter.training.rollout_feedback.max_policy_staleness",
             -1,
             "max_policy_staleness",
         ),
         (
-            "actor_rollout_ref.rollout.drafter.training.drafter_opd.max_drafter_staleness",
+            "actor_rollout_ref.rollout.drafter.training.rollout_feedback.max_drafter_staleness",
             1.5,
             "max_drafter_staleness",
         ),
@@ -178,7 +178,7 @@ def test_supported_algorithms_and_disabled_opd(algorithm):
     cfg = config()
     cfg.actor_rollout_ref.rollout.drafter.speculative_algorithm = algorithm
     SpecoV1Mixin._speco_validate_v1_training_config(cfg)
-    cfg.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable = False
+    cfg.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode = "off"
     cfg.trainer.v1.trainer_mode = "separate_async"
     SpecoV1Mixin._speco_validate_v1_training_config(cfg)
 
@@ -213,7 +213,7 @@ def trace(layout):
     }
 
 
-def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_tag=0, opd=True, truncate=False, response_tokens=4, empty_width=False):
+def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_tag=0, opd=True, truncate=False, response_tokens=4, empty_width=False, feedback_mode=None, feedback_extra=None):
     # Deliberately long synthetic padding: it must not rely on the short-row rule.
     data = {
         "prompts": torch.tensor([[11, 12], [31, 32]]),
@@ -253,7 +253,13 @@ def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_t
     )
     trainer = SpecoV1Mixin()
     trainer.config = config()
-    trainer.config.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable = opd
+    trainer.config.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode = (
+        feedback_mode if feedback_mode is not None else ("opd" if opd else "off")
+    )
+    if feedback_extra:
+        trainer.config.actor_rollout_ref.rollout.drafter.training.rollout_feedback.update(
+            feedback_extra
+        )
     trainer.config.trainer.v1.trainer_mode = mode
     trainer.global_steps = step
     trainer._speco_v1_opd_drafter_revision = revision
@@ -348,6 +354,57 @@ def test_tq_and_legacy_collection_and_anchor_plans_match(
     assert (plans[0][:, 0] >= 0).any()
 
 
+def test_v1_rar_sync_trace_and_collection_plan(monkeypatch):
+    evidence = trace("dspark")
+    batch = tq_batch(monkeypatch, evidence, feedback_mode="rar", mode="sync")
+    assert batch.non_tensor_batch["_speco_opd_policy_lag"].tolist() == [0, 0]
+    assert batch.non_tensor_batch["_speco_opd_drafter_lag"].tolist() == [0, 0]
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer._speco_drafter_training_config()["rollout_feedback"] = {
+        "mode": "rar",
+        "capture": True,
+    }
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    assert plan is not None
+    assert plan["collect_mask"].tolist() == [True, False]
+
+
+def test_v1_rar_optional_missing_trace_keeps_row(monkeypatch):
+    batch = tq_batch(
+        monkeypatch,
+        None,
+        feedback_mode="rar",
+        feedback_extra={"missing_trace_policy": "uniform"},
+    )
+    assert batch.non_tensor_batch[TRACE_KEY][0] is None
+    assert batch.non_tensor_batch["_speco_opd_policy_lag"].tolist() == [0, 0]
+
+
+def test_v1_rar_rejects_async_trainer_modes():
+    cfg = config()
+    cfg.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode = "rar"
+    cfg.trainer.v1.trainer_mode = "colocate_async"
+    with pytest.raises(ValueError, match="RAR async is not supported yet"):
+        SpecoV1Mixin._speco_validate_v1_training_config(cfg)
+
+
+def test_rar_replay_filter_keeps_optional_missing_trace():
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+
+    trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    cfg = OmegaConf.to_container(config().actor_rollout_ref)
+    cfg["rollout"]["drafter"]["training"]["rollout_feedback"] = {
+        "mode": "rar",
+        "capture": True,
+        "missing_trace_policy": "uniform",
+    }
+    trainer.config = cfg
+    trainer.current_rl_step = 0
+    trainer.opd_drafter_revision = 0
+    valid = {TRACE_KEY: {**trace("dspark"), "target_revision_min": 0}}
+    assert trainer._filter_opd_training_data([{}, valid]) == [{}, valid]
+
+
 def test_all_padding_returns_no_collection_plan(monkeypatch):
     batch = tq_batch(monkeypatch, trace("dspark"))
     batch.non_tensor_batch["_speco_v1_is_padding"][:] = True
@@ -406,7 +463,7 @@ def test_buffer_rechecks_revisions_when_training_advances():
     trainer.config = config().actor_rollout_ref
     trainer.current_rl_step = 3
     trainer.opd_drafter_revision = 2
-    opd = trainer.config.rollout.drafter.training.drafter_opd
+    opd = trainer.config.rollout.drafter.training.rollout_feedback
     old = {TRACE_KEY: {**trace("dspark"), "target_revision_min": 0}}
     fresh = {
         TRACE_KEY: {
@@ -500,7 +557,7 @@ def test_v1_rollout_history_capture_forwards_teacher_head_options(monkeypatch):
     trainer = SpecoV1Mixin()
     trainer.config = config()
     training = trainer.config.actor_rollout_ref.rollout.drafter.training
-    training.drafter_opd.enable = False
+    training.rollout_feedback.mode = "off"
     training.collect_hidden_states_from_rollout = True
     trainer._speco_dspark_history_enabled = lambda: True
     trainer._speco_drafter_training_config = lambda: training
@@ -929,15 +986,15 @@ def test_ineligible_response_without_trace_is_skipped(monkeypatch, tokens, empty
     ("actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob", False, "collect_hidden_states_from_old_logprob=true"),
     ("actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_sgl", True, "collect_hidden_states_from_sgl=false"),
     ("actor_rollout_ref.rollout.drafter.training.use_logits", True, "use_logits=false"),
-    ("actor_rollout_ref.rollout.drafter.training.specopd.enable", True, "only one"),
+    ("actor_rollout_ref.rollout.drafter.training.specopd.enable", True, "Conflicting"),
     ("trainer.v1.separate_async.hybrid_rollout.enable_switch", True, "enable_switch=false"),
     ("actor_rollout_ref.rollout.drafter.training.dspark_per_position_loss_weight", "invalid", "per_position_loss_weight"),
     ("actor_rollout_ref.rollout.drafter.training.target_lm_head_row_restricted_sync", "yes", "boolean"),
-    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.anchor_planner", "invalid", "anchor_planner"),
-    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.loss", "invalid", "loss=ce"),
-    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.random_anchor_ratio", 1.1, "random_anchor_ratio"),
-    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.first_reject_weight", float("nan"), "first_reject_weight"),
-    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.chunk_size", 0, "chunk_size"),
+    ("actor_rollout_ref.rollout.drafter.training.rollout_feedback.anchor_planner", "invalid", "anchor_planner"),
+    ("actor_rollout_ref.rollout.drafter.training.rollout_feedback.opd.loss", "invalid", "loss=ce"),
+    ("actor_rollout_ref.rollout.drafter.training.rollout_feedback.random_anchor_ratio", 1.1, "random_anchor_ratio"),
+    ("actor_rollout_ref.rollout.drafter.training.rollout_feedback.first_reject_weight", float("nan"), "first_reject_weight"),
+    ("actor_rollout_ref.rollout.drafter.training.rollout_feedback.opd.chunk_size", 0, "chunk_size"),
     ("actor_rollout_ref.rollout.drafter.training.lk_temperature", 0, "lk_temperature"),
 ])
 def test_opd_setup_rejects_unsupported_combinations(path, value, match):
@@ -1049,7 +1106,7 @@ def test_both_startup_validators_reject_simultaneous_opd(mode):
     cfg.trainer.v1.trainer_mode = mode
     OmegaConf.update(cfg, "actor_rollout_ref.rollout.drafter.training.specopd.enable", True, force_add=True)
     for validate in (SpecoV1Mixin._speco_validate_v1_training_config, validate_specopd_config):
-        with pytest.raises(ValueError, match="only one"):
+        with pytest.raises(ValueError, match="Conflicting"):
             validate(cfg)
 
 

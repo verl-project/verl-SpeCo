@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from verl_speco.integration.verify_trace import TRACE_KEY
 from verl_speco.trainer.scheduler import CallbackDrafterWorkerExecutor
 
 torch = pytest.importorskip(
@@ -2043,9 +2044,14 @@ def test_drafter_opd_missing_trace_fails_before_worker_dispatch(fields):
     assert dispatched == []
 
 
-def test_drafter_opd_collection_preserves_tool_tokens_mask_and_trace():
+@pytest.mark.parametrize("feedback_mode", ["opd", "rar"])
+def test_trace_collection_preserves_tool_tokens_mask_and_trace(feedback_mode):
     trainer = _oldlogprob_collect_plan_trainer()
-    trainer._speco_drafter_training_config()["drafter_opd"] = {"enable": True}
+    training = trainer._speco_drafter_training_config()
+    if feedback_mode == "opd":
+        training["drafter_opd"] = {"enable": True}
+    else:
+        training["rollout_feedback"] = {"mode": "rar", "capture": True}
     evidence = {"turns": [{"prompt_length": 2, "response_length": 1}]}
     batch = SimpleNamespace(
         batch={"prompts": torch.tensor([[0, 11, 12]]),
@@ -2064,6 +2070,64 @@ def test_drafter_opd_collection_preserves_tool_tokens_mask_and_trace():
     assert sample["input_ids"].tolist() == [[11, 12, 21, 22, 23, 24]]
     assert sample["response_mask"].tolist() == [[1, 0, 0, 1]]
     assert sample["_speco_verify_trace"] == evidence
+
+
+@pytest.mark.parametrize("policy", ["uniform", "skip_sample"])
+def test_rar_optional_missing_trace_collects_sample_without_trace(policy):
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer._speco_drafter_training_config()["rollout_feedback"] = {
+        "mode": "rar",
+        "capture": True,
+        "missing_trace_policy": policy,
+    }
+    batch = SimpleNamespace(
+        batch={
+            "prompts": torch.tensor([[11, 12]]),
+            "responses": torch.tensor([[21, 22, 23, 24]]),
+            "attention_mask": torch.ones((1, 6), dtype=torch.long),
+            "response_mask": torch.tensor([[1, 1, 1, 0]], dtype=torch.long),
+        },
+        non_tensor_batch={},
+    )
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    assert plan is not None
+    captured = {}
+    trainer._speco_execute_collection = lambda plan, payload: (
+        captured.setdefault("payload", payload)
+        or SimpleNamespace(collected_samples=1)
+    )
+    output = {
+        _speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.randn(1, 3, 2)
+    }
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 1
+    sample = captured["payload"].buckets[0][0]
+    assert TRACE_KEY not in sample
+    assert sample["input_ids"].tolist() == [[11, 12, 21, 22, 23, 24]]
+    assert sample["response_mask"].tolist() == [[1, 1, 1, 0]]
+
+
+def test_rar_missing_trace_error_policy_still_fails_collection():
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer._speco_drafter_training_config()["rollout_feedback"] = {
+        "mode": "rar",
+        "capture": True,
+    }
+    batch = SimpleNamespace(
+        batch={
+            "prompts": torch.tensor([[11, 12]]),
+            "responses": torch.tensor([[21, 22, 23, 24]]),
+            "attention_mask": torch.ones((1, 6), dtype=torch.long),
+            "response_mask": torch.ones((1, 4), dtype=torch.long),
+        },
+        non_tensor_batch={},
+    )
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    dispatched = []
+    trainer._speco_execute_collection = lambda *args: dispatched.append(args)
+    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.randn(1, 3, 2)}
+    with pytest.raises(ValueError, match="before worker dispatch: step=.*batch_idx=0"):
+        trainer._speco_collect_oldlogprob_features(batch, plan, output)
+    assert dispatched == []
 
 
 @pytest.mark.parametrize(

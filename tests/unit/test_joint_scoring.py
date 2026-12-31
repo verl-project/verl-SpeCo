@@ -45,6 +45,32 @@ def make_model(attention="eager", *, vocab_size=48):
     return Qwen3ForCausalLM(config)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA readouts")
+def test_joint_readouts_follow_output_device_with_cpu_offloaded_parameters():
+    class OffloadedModel(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.register_parameter("offloaded", torch.nn.Parameter(torch.zeros(1)))
+            self.model = model
+            self.config = model.config
+
+        def forward(self, **kwargs):
+            return self.model(**{
+                key: value.cuda() if torch.is_tensor(value) else value
+                for key, value in kwargs.items()
+            })
+
+    model = make_model().cuda().eval()
+    expected, _ = score_joint_batch(model, requests(), hidden_state_indices=(1,), calculate_entropy=True)
+    actual, _ = score_joint_batch(
+        OffloadedModel(model).eval(), requests(), hidden_state_indices=(1,), calculate_entropy=True
+    )
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result.response_log_probs, reference.response_log_probs)
+        for branch, expected_branch in zip(result.branches, reference.branches, strict=True):
+            torch.testing.assert_close(branch.target_logz, expected_branch.target_logz)
+
+
 def requests():
     return (
         JointScoringRequest(
