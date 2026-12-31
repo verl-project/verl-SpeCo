@@ -79,8 +79,12 @@ def main(config):
 
     from verl_speco.integration.compat import check_compatible_verl
     from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+    from verl_speco.trainer.target_embedding_sync import (
+        validate_sft_target_embedding_sync_config,
+    )
 
     check_compatible_verl()
+    validate_sft_target_embedding_sync_config(config)
     auto_set_device(config)
 
     if not ray.is_initialized():

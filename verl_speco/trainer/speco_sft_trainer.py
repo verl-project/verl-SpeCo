@@ -86,11 +86,21 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         """
         self.speco_worker_cls = kwargs.pop("speco_worker_cls", None)
 
+        from verl_speco.trainer.target_embedding_sync import (
+            validate_sft_target_embedding_sync_config,
+        )
+
+        init_config = (
+            kwargs.get("config") if "config" in kwargs else (args[0] if args else None)
+        )
+        validate_sft_target_embedding_sync_config(init_config)
+
         # 多卡资源池共享：_build_engine（在 super().__init__ 中调用）会设置此属性
         # 必须在 super().__init__ 之前初始化，避免被覆盖
         self._speco_actor_resource_pool = None
 
         super().__init__(*args, **kwargs)
+        validate_sft_target_embedding_sync_config(getattr(self, "config", None))
 
         # SPECO 状态变量（复用 SpecoRayPPOTrainer 的命名）
         self.drafter_wg = None

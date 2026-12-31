@@ -355,16 +355,21 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         drafter_config.block_size = block_size
 
         draft_model = DFlash2DraftModel(deepcopy(drafter_config))
+        loaded_embed_from_ckpt = False
         if (
             spec_model_path
             and os.path.exists(spec_model_path)
             and os.path.exists(config_path)
         ):
-            self._load_draft_checkpoint(
+            loaded_embed_from_ckpt = self._load_draft_checkpoint(
                 draft_model, spec_model_path, normalized_state=normalized_state
             )
-        draft_model.load_embedding(target_model_path)
-        draft_model.freeze_embedding()
+        self._init_draft_embeddings(
+            draft_model,
+            target_model_path,
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+        )
 
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config

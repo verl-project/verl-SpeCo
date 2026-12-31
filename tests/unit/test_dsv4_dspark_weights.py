@@ -1875,3 +1875,387 @@ def test_load_released_draft_strict_completeness_with_ep_rank(tmp_path, monkeypa
         model.layers[0].ffn.experts.w1[0],
         full_model.layers[0].ffn.experts.w1.detach()[2].to(torch.float32),
     )
+
+
+def _make_dsv4_backend_for_build(
+    *,
+    spec_dir,
+    target_dir,
+    target_hf_cfg,
+    random_init: bool = False,
+    skip_loading: bool = False,
+    sync_target_embeddings: bool = False,
+    resume_trainer_state: bool = True,
+):
+    _require_backend_stack()
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "model": {"path": str(target_dir)},
+            "rollout": {
+                "drafter": {
+                    "model_path": str(spec_dir),
+                    "training": {
+                        "sync_target_embeddings": sync_target_embeddings,
+                        "resume_trainer_state_from_checkpoint": resume_trainer_state,
+                        "dsv4_dspark_random_init": random_init,
+                        "dsv4_dspark_weight_dtype": "float32",
+                        "dsv4_dspark_num_hidden_layers": 2,
+                        "dsv4_dspark_block_size": 4,
+                        "dsv4_dspark_num_anchors": 2,
+                        "dsv4_dspark_backbone_n_routed_experts": 4,
+                        "dsv4_dspark_backbone_n_activated_experts": 2,
+                        "dsv4_dspark_backbone_moe_inter_dim": 32,
+                        "dsv4_dspark_backbone_hc_mult": 2,
+                        "dsv4_dspark_num_target_layers": 2,
+                        "dsv4_dspark_target_layer_ids": [5, 6],
+                        "dsv4_dspark_mask_token_id": 127,
+                    },
+                }
+            },
+        }
+    )
+    backend = DSV4DSparkTrainerBackend(cfg, target_hf_cfg)
+    if skip_loading:
+        backend._skip_weight_loading = True
+    return backend
+
+
+def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
+    tmp_path, monkeypatch
+):
+    """Verify rank-0 vs skip_loading parity across released mtp.* and SpeCo checkpoints."""
+    _require_backend_stack()
+    from types import SimpleNamespace
+
+    from verl_speco.models.dsv4_dspark import DSV4DSparkDraftModel
+    from verl_speco.tools.convert_checkpoint import convert
+
+    template = _tiny_dsv4_model()
+    cfg_dict = template.config.to_dict()
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    target_hf_cfg = SimpleNamespace(
+        hidden_size=64,
+        vocab_size=128,
+        num_hidden_layers=8,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=128,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        intermediate_size=128,
+    )
+
+    load_embed_calls: list[str] = []
+
+    def fake_load_embedding(self, path):
+        load_embed_calls.append(str(path))
+        with torch.no_grad():
+            self.embed_tokens.weight.fill_(7.0)
+
+    monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", fake_load_embedding)
+
+    def build(
+        spec_dir,
+        *,
+        skip_loading=False,
+        random_init=False,
+        sync_target_embeddings=False,
+        resume_trainer_state=True,
+    ):
+        backend = _make_dsv4_backend_for_build(
+            spec_dir=spec_dir,
+            target_dir=target_dir,
+            target_hf_cfg=target_hf_cfg,
+            skip_loading=skip_loading,
+            random_init=random_init,
+            sync_target_embeddings=sync_target_embeddings,
+            resume_trainer_state=resume_trainer_state,
+        )
+        backend._get_target_hf_config = lambda: target_hf_cfg
+        backend._build_target_lm_head = lambda _p, _c: SimpleNamespace(
+            weight=torch.zeros(128, 64)
+        )
+        model, _ = backend.build_model()
+        return backend, model
+
+    full_released, _skipped, _n_unstacked = convert(template.state_dict(), 2)
+
+    # 1) Released mtp.* checkpoint WITHOUT a top-level embedding alias:
+    #    rank 0 fails closed (essential key guard), and skip_loading mirrors preserve=False.
+    mtp_no_embed = tmp_path / "mtp_no_embed"
+    mtp_no_embed.mkdir()
+    (mtp_no_embed / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    released_no_embed = {
+        k: v.detach().clone()
+        for k, v in full_released.items()
+        if k not in ("embed.weight", "embed_tokens.weight")
+    }
+    _write_index(mtp_no_embed, released_no_embed)
+    load_embed_calls.clear()
+    with pytest.raises(ValueError, match="embed_tokens.weight"):
+        build(mtp_no_embed, skip_loading=False)
+    b1, _ = build(mtp_no_embed, skip_loading=True)
+    assert b1._embedding_loaded_from_checkpoint_preserved is False
+
+    # 2) Released mtp.* checkpoint WITH top-level embed.weight or embed_tokens.weight alias:
+    #    preserve on rank 0 & skip_loading ranks; random_init=True overrides back to False.
+    for alias_idx, embed_key in enumerate(("embed.weight", "embed_tokens.weight")):
+        mtp_with_embed = tmp_path / f"mtp_with_{alias_idx}"
+        mtp_with_embed.mkdir()
+        (mtp_with_embed / "config.json").write_text(
+            json.dumps(cfg_dict), encoding="utf-8"
+        )
+        ckpt_embed = torch.full((128, 64), 3.25 + alias_idx)
+        released_with_embed = {
+            k: v.detach().clone()
+            for k, v in full_released.items()
+            if k not in ("embed.weight", "embed_tokens.weight")
+        }
+        released_with_embed[embed_key] = ckpt_embed
+        _write_index(mtp_with_embed, released_with_embed)
+        load_embed_calls.clear()
+        b0_e, m0_e = build(mtp_with_embed, skip_loading=False)
+        assert b0_e._embedding_loaded_from_checkpoint_preserved is True
+        assert load_embed_calls == []
+        torch.testing.assert_close(m0_e.draft_model.embed_tokens.weight, ckpt_embed)
+        assert (
+            build(mtp_with_embed, skip_loading=True)[
+                0
+            ]._embedding_loaded_from_checkpoint_preserved
+            is True
+        )
+        assert (
+            build(mtp_with_embed, skip_loading=True, random_init=True)[
+                0
+            ]._embedding_loaded_from_checkpoint_preserved
+            is False
+        )
+
+    # 3) Sharded SpeCo non-mtp.* synced checkpoint with metadata.json + separate embed/backbone shards:
+    speco_ckpt = tmp_path / "speco_non_mtp"
+    speco_ckpt.mkdir()
+    (speco_ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (speco_ckpt / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+                "trainer_state": {
+                    "has_ever_applied_target_embedding": True,
+                    "applied_target_embedding_weight_step": 5,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    state_all = {k: v.detach().clone() for k, v in template.state_dict().items()}
+    state_all["embed_tokens.weight"] = torch.full((128, 64), 4.5)
+    state_all["fc.weight"] = template.fc.weight.detach().clone() + 2.0
+    embed_shard = {
+        "draft_model.embed_tokens.weight": state_all.pop("embed_tokens.weight")
+    }
+    safetensors_torch.save_file(
+        embed_shard, str(speco_ckpt / "shard-embed.safetensors")
+    )
+    safetensors_torch.save_file(
+        state_all, str(speco_ckpt / "shard-backbone.safetensors")
+    )
+    weight_map = {k: "shard-embed.safetensors" for k in embed_shard}
+    weight_map.update({k: "shard-backbone.safetensors" for k in state_all})
+    (speco_ckpt / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+    load_embed_calls.clear()
+    b0_s, m0_s = build(
+        speco_ckpt,
+        skip_loading=False,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert b0_s._embedding_loaded_from_checkpoint_preserved is True
+    assert load_embed_calls == []
+    torch.testing.assert_close(
+        m0_s.draft_model.embed_tokens.weight, torch.full((128, 64), 4.5)
+    )
+    torch.testing.assert_close(
+        m0_s.draft_model.fc.weight, template.fc.weight.detach() + 2.0
+    )
+    assert (
+        build(
+            speco_ckpt,
+            skip_loading=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
+        )[0]._embedding_loaded_from_checkpoint_preserved
+        is True
+    )
+    assert (
+        build(
+            speco_ckpt,
+            skip_loading=True,
+            random_init=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
+        )[0]._embedding_loaded_from_checkpoint_preserved
+        is False
+    )
+    # Disabling sync or trainer-state resume re-seeds from target on both rank 0 and skip_loading
+    for sync_flag, resume_flag in ((False, True), (True, False)):
+        load_embed_calls.clear()
+        b0_off, m0_off = build(
+            speco_ckpt,
+            skip_loading=False,
+            sync_target_embeddings=sync_flag,
+            resume_trainer_state=resume_flag,
+        )
+        assert b0_off._embedding_loaded_from_checkpoint_preserved is False
+        assert load_embed_calls == [str(target_dir)]
+        torch.testing.assert_close(
+            m0_off.draft_model.embed_tokens.weight, torch.full((128, 64), 7.0)
+        )
+        assert (
+            build(
+                speco_ckpt,
+                skip_loading=True,
+                sync_target_embeddings=sync_flag,
+                resume_trainer_state=resume_flag,
+            )[0]._embedding_loaded_from_checkpoint_preserved
+            is False
+        )
+
+    # 4) P1-06: Sharded PyTorch .bin checkpoint (safe_serialization=False) and single
+    #    pytorch_model.bin reload without triggering SafetensorError on rank 0 or skip_loading.
+    sharded_bin_ckpt = tmp_path / "speco_sharded_bin"
+    sharded_bin_ckpt.mkdir()
+    (sharded_bin_ckpt / "config.json").write_text(
+        json.dumps(cfg_dict), encoding="utf-8"
+    )
+    (sharded_bin_ckpt / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 6,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+                "trainer_state": {
+                    "has_ever_applied_target_embedding": True,
+                    "applied_target_embedding_weight_step": 6,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_state_all = {k: v.detach().clone() for k, v in template.state_dict().items()}
+    bin_state_all["embed_tokens.weight"] = torch.full((128, 64), 5.25)
+    bin_state_all["fc.weight"] = template.fc.weight.detach().clone() + 3.0
+    bin_embed_shard = {
+        "draft_model.embed_tokens.weight": bin_state_all.pop("embed_tokens.weight")
+    }
+    torch.save(bin_embed_shard, sharded_bin_ckpt / "pytorch_model-00001-of-00002.bin")
+    torch.save(bin_state_all, sharded_bin_ckpt / "pytorch_model-00002-of-00002.bin")
+    bin_weight_map = {k: "pytorch_model-00001-of-00002.bin" for k in bin_embed_shard}
+    bin_weight_map.update(
+        {k: "pytorch_model-00002-of-00002.bin" for k in bin_state_all}
+    )
+    (sharded_bin_ckpt / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": bin_weight_map}), encoding="utf-8"
+    )
+    load_embed_calls.clear()
+    b0_bin, m0_bin = build(
+        sharded_bin_ckpt,
+        skip_loading=False,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert b0_bin._embedding_loaded_from_checkpoint_preserved is True
+    assert load_embed_calls == []
+    torch.testing.assert_close(
+        m0_bin.draft_model.embed_tokens.weight, torch.full((128, 64), 5.25)
+    )
+    torch.testing.assert_close(
+        m0_bin.draft_model.fc.weight, template.fc.weight.detach() + 3.0
+    )
+    assert (
+        build(
+            sharded_bin_ckpt,
+            skip_loading=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
+        )[0]._embedding_loaded_from_checkpoint_preserved
+        is True
+    )
+
+    single_bin_ckpt = tmp_path / "speco_single_bin"
+    single_bin_ckpt.mkdir()
+    (single_bin_ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (single_bin_ckpt / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 7,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+                "trainer_state": {
+                    "has_ever_applied_target_embedding": True,
+                    "applied_target_embedding_weight_step": 7,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    single_bin_state = {k: v.detach().clone() for k, v in template.state_dict().items()}
+    single_bin_state["embed_tokens.weight"] = torch.full((128, 64), 6.5)
+    torch.save(single_bin_state, single_bin_ckpt / "pytorch_model.bin")
+    b0_single, m0_single = build(
+        single_bin_ckpt,
+        skip_loading=False,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert b0_single._embedding_loaded_from_checkpoint_preserved is True
+    torch.testing.assert_close(
+        m0_single.draft_model.embed_tokens.weight, torch.full((128, 64), 6.5)
+    )
+    b1_single, m1_single = build(
+        single_bin_ckpt,
+        skip_loading=True,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert b1_single._embedding_loaded_from_checkpoint_preserved is True
+    assert {k: tuple(v.shape) for k, v in m0_single.named_parameters()} == {
+        k: tuple(v.shape) for k, v in m1_single.named_parameters()
+    }
+
+    # 5) Omitted confidence-head config on non-mtp .bin checkpoint: rank 0 and
+    #    skip_loading ranks must infer identical topology (parameter names & shapes).
+    from verl_speco.models.dsv4_dspark import DSV4DSparkConfig
+
+    conf_cfg = DSV4DSparkConfig(**{**cfg_dict, "enable_confidence_head": True})
+    conf_template = DSV4DSparkDraftModel(conf_cfg)
+    conf_cfg_omitted = dict(cfg_dict)
+    conf_cfg_omitted.pop("enable_confidence_head", None)
+    conf_cfg_omitted.pop("dspark_enable_confidence_head", None)
+    conf_bin_ckpt = tmp_path / "speco_bin_omitted_conf"
+    conf_bin_ckpt.mkdir()
+    (conf_bin_ckpt / "config.json").write_text(
+        json.dumps(conf_cfg_omitted), encoding="utf-8"
+    )
+    conf_state = {k: v.detach().clone() for k, v in conf_template.state_dict().items()}
+    torch.save(conf_state, conf_bin_ckpt / "pytorch_model.bin")
+    b0_conf, m0_conf = build(conf_bin_ckpt, skip_loading=False)
+    b1_conf, m1_conf = build(conf_bin_ckpt, skip_loading=True)
+    assert m0_conf.draft_model.confidence_head is not None
+    assert m1_conf.draft_model.confidence_head is not None
+    assert {k: tuple(v.shape) for k, v in m0_conf.named_parameters()} == {
+        k: tuple(v.shape) for k, v in m1_conf.named_parameters()
+    }
+    assert (
+        b0_conf._embedding_loaded_from_checkpoint_preserved
+        is b1_conf._embedding_loaded_from_checkpoint_preserved
+    )
