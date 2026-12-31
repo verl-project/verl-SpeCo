@@ -694,8 +694,17 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
                 # no longer guaranteed to exceed the confidence row count.
                 assert 0 < diagnostic["confidence_weighted_token_count"]
                 assert 0 < diagnostic["ce_weighted_token_count"]
-            denominator = reference["local_num_tokens"].detach().clone()
-            reference_loss = reference["total_local_ploss"] / denominator.clamp(min=1)
+            from verl_speco.backends.loss_terms import normalize_loss_terms
+
+            reference_terms = normalize_loss_terms(reference["loss_terms"])
+            reference_loss = reference_terms[0].numerator.new_zeros(())
+            for term in reference_terms:
+                if term.weight == 0:
+                    continue
+                denominator = term.denominator
+                if term.denominator_floor > 0:
+                    denominator = denominator.clamp_min(term.denominator_floor)
+                reference_loss = reference_loss + term.weight * term.numerator / denominator
         reference_loss.backward()
         reference_optimizer.step()
         if strategy == "fsdp1":

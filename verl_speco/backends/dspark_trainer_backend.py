@@ -79,15 +79,18 @@ def _unwrap_dspark_model(model: Any) -> Any:
 
     seen: set[int] = set()
     while model is not None and id(model) not in seen:
-        if hasattr(model, "_last_loss_terms"):
-            return model
         seen.add(id(model))
         inner = getattr(model, "module", None)
         if inner is None:
             inner = getattr(model, "_fsdp_wrapped_module", None)
         if inner is None:
             inner = getattr(model, "_orig_mod", None)
-        model = inner
+        if inner is not None and inner is not model:
+            model = inner
+            continue
+        break
+    if model is not None and hasattr(model, "_last_loss_terms"):
+        return model
     return None
 
 

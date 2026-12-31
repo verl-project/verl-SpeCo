@@ -9435,6 +9435,12 @@ class DrafterBaseTrainer:
                 zero=padding_batch,
             )
             local_loss = local_loss * float(loss_dict["p_weight"])
+            # Term numerators can bypass the model's returned loss tensor. Keep
+            # that output on the autograd path (with a zero coefficient) so
+            # module output hooks such as FSDP2 pre-backward still fire in
+            # lockstep on every rank.
+            if l_p.requires_grad:
+                local_loss = local_loss + l_p * 0.0
         else:
             # DSpark already normalizes its component losses before producing the
             # rank-local objective. Preserve that objective and weight it by the
