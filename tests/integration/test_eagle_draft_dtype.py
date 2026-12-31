@@ -37,7 +37,7 @@ def test_bf16_config(tmp_path, algorithm, draft_cls):
     target.save_pretrained(tmp_path / "target")
     draft = draft_cls(draft_cls.config_class(**SIZES)).half()
     draft.save_pretrained(tmp_path / "draft")
-    draft.config.dtype = torch.bfloat16
+    draft.config.torch_dtype = torch.bfloat16
     draft.config.save_pretrained(tmp_path / "draft")
     drafter = {
         "speculative_algorithm": algorithm,
