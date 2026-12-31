@@ -49,7 +49,10 @@ from verl_speco.config import (
     validate_dspine_source,
     validate_timeout,
 )
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    normalize_standalone_layer_ids,
+    resolve_checkpoint_layer_ids,
+)
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
     DrafterBaseTrainer,
@@ -4056,6 +4059,30 @@ def _source_target_layer_ids(
     return None
 
 
+def _target_depth_for_layer_validation(trainer: DrafterBaseTrainer) -> int | None:
+    config = getattr(trainer, "config", None)
+    candidates = [
+        getattr(config, "model", None),
+        getattr(getattr(config, "actor_rollout_ref", None), "model", None),
+    ]
+    for model_cfg in candidates:
+        if model_cfg is None:
+            continue
+        model_path = (
+            model_cfg.get("path")
+            if hasattr(model_cfg, "get")
+            else getattr(model_cfg, "path", None)
+        )
+        if not model_path:
+            continue
+        from verl_speco.producer.target_config import resolve_local_num_hidden_layers
+
+        depth = resolve_local_num_hidden_layers(model_path)
+        if depth is not None:
+            return depth
+    return None
+
+
 def _assert_standalone_layer_migration(
     trainer: DrafterBaseTrainer, backend_type: str | None
 ) -> None:
@@ -4078,22 +4105,48 @@ def _assert_standalone_layer_migration(
     _, expected_vllm_ids = normalize_standalone_layer_ids(
         backend_type, launcher_layer_ids, None
     )
-    source_vllm_ids = _source_vllm_aux_layer_ids(source_config)
-    if source_vllm_ids is not None:
-        if source_vllm_ids != list(expected_vllm_ids):
+    depth = _target_depth_for_layer_validation(trainer)
+    child_keys = tuple(
+        dict.fromkeys(
+            (
+                "dflash_config",
+                f"{backend_type}_config",
+                "dspark_config",
+                "dsv4_dspark_config",
+                "eagle_config",
+            )
+        )
+    )
+    resolved = resolve_checkpoint_layer_ids(
+        source_config,
+        num_hidden_layers=depth,
+        child_keys=child_keys,
+    )
+    if resolved is None:
+        return
+    if resolved.output_indexed:
+        if list(resolved.decoder_ids) != list(launcher_layer_ids):
             raise ValueError(
                 "Standalone layer-ID migration mismatch: source checkpoint "
-                f"vLLM IDs are {source_vllm_ids}, but launcher decoder IDs "
+                f"vLLM IDs are {list(resolved.raw_ids)}, but launcher decoder IDs "
                 f"{launcher_layer_ids} imply {list(expected_vllm_ids)}"
             )
         return
-    source_target_ids = _source_target_layer_ids(source_config, backend_type)
-    if source_target_ids is not None and source_target_ids != launcher_layer_ids:
-        raise ValueError(
-            "Cannot safely migrate standalone checkpoint target_layer_ids "
-            f"{source_target_ids}: source config has no explicit vLLM auxiliary "
-            f"IDs and launcher expects {launcher_layer_ids}"
-        )
+    if list(resolved.decoder_ids) == list(launcher_layer_ids):
+        return
+    # Only DSV4 has legacy checkpoints whose decoder IDs were stored with
+    # output-index semantics, and only when the target depth is unreadable.
+    if (
+        depth is None
+        and str(backend_type).strip().lower() == "dsv4_dspark"
+        and list(resolved.raw_ids) == list(expected_vllm_ids)
+    ):
+        return
+    raise ValueError(
+        "Cannot safely migrate standalone checkpoint target_layer_ids "
+        f"{list(resolved.raw_ids)}: source config has no explicit vLLM auxiliary "
+        f"IDs and launcher expects {launcher_layer_ids}"
+    )
 
 
 def _raise_standalone_export_error(trainer: DrafterBaseTrainer) -> None:
@@ -4180,6 +4233,112 @@ def _resolve_target_model_type(
         "Cannot determine the target model family for LiLiCorr export; "
         "set a Qwen-family target_model_type or keep a Qwen target config."
     )
+
+
+_DSV4_ROPE_EXPORT_KEYS = (
+    "dsv4_rope_theta",
+    "dsv4_rope_factor",
+    "dsv4_original_seq_len",
+    "dsv4_beta_fast",
+    "dsv4_beta_slow",
+)
+
+
+def _sync_dsv4_runtime_rope_config(
+    runtime_config: dict[str, Any],
+    variant_config: dict[str, Any],
+    training_config: dict[str, Any],
+) -> None:
+    """Export the effective DSV4 RoPE parameters into standard serving fields.
+
+    The draft backbone rotates with ``dsv4_rope_*``. Keeping the source
+    target's standard ``rope_parameters`` unchanged would make inference use
+    different phases than training whenever those effective values differ.
+    """
+
+    if not any(training_config.get(key) is not None for key in _DSV4_ROPE_EXPORT_KEYS):
+        return
+    for label, config in (
+        ("runtime", runtime_config),
+        ("training", training_config),
+    ):
+        for key in ("rope_scaling", "rope_parameters"):
+            candidate = config.get(key)
+            if isinstance(candidate, dict) and any(
+                isinstance(candidate.get(nested_key), dict)
+                for nested_key in ("main", "compress")
+            ):
+                raise ValueError(
+                    f"DSV4 {label} config {key} uses unsupported nested "
+                    "main/compress RoPE blocks; flatten before exporting."
+                )
+    source_scaling: dict[str, Any] = {}
+    for key in ("rope_scaling", "rope_parameters"):
+        candidate = runtime_config.get(key)
+        if isinstance(candidate, dict):
+            source_scaling.update(candidate)
+    theta = training_config.get("dsv4_rope_theta")
+    if theta is not None:
+        theta_value = float(theta)
+    elif runtime_config.get("rope_theta") is not None:
+        theta_value = float(runtime_config["rope_theta"])
+    elif source_scaling.get("rope_theta") is not None:
+        theta_value = float(source_scaling["rope_theta"])
+    else:
+        theta_value = None
+    factor = training_config.get("dsv4_rope_factor")
+    if factor is None:
+        factor = source_scaling.get("factor")
+    raw_original_seq_len = training_config.get("dsv4_original_seq_len")
+    if raw_original_seq_len is None:
+        raw_original_seq_len = source_scaling.get("original_max_position_embeddings")
+    original_seq_len = (
+        int(raw_original_seq_len) if raw_original_seq_len is not None else 0
+    )
+    beta_fast = training_config.get("dsv4_beta_fast")
+    if beta_fast is None:
+        beta_fast = source_scaling.get("beta_fast")
+    beta_slow = training_config.get("dsv4_beta_slow")
+    if beta_slow is None:
+        beta_slow = source_scaling.get("beta_slow")
+    scaling_active = original_seq_len > 0
+
+    if scaling_active:
+        scaling = dict(source_scaling)
+        for key in ("type", "scaling_type", "rope_theta", "rope_type"):
+            scaling.pop(key, None)
+        scaling["rope_type"] = "yarn"
+        if factor is not None:
+            scaling["factor"] = float(factor)
+        scaling["original_max_position_embeddings"] = original_seq_len
+        if beta_fast is not None:
+            scaling["beta_fast"] = float(beta_fast)
+        if beta_slow is not None:
+            scaling["beta_slow"] = float(beta_slow)
+        runtime_config["rope_scaling"] = dict(scaling)
+        rope_parameters = dict(scaling)
+        if theta_value is not None:
+            rope_parameters["rope_theta"] = theta_value
+        runtime_config["rope_parameters"] = rope_parameters
+    else:
+        # Explicit default RoPE is unscaled: emit only the minimal standard
+        # fields so YaRN-only source keys (mscale, attention_factor, ...) do not
+        # leak into a default config and trip strict transformers/vLLM checks.
+        default_rope: dict[str, Any] = {"rope_type": "default"}
+        if theta_value is not None:
+            default_rope["rope_theta"] = theta_value
+        runtime_config.pop("rope_scaling", None)
+        runtime_config["rope_parameters"] = default_rope
+    if theta_value is not None:
+        runtime_config["rope_theta"] = theta_value
+
+    # Keep the authoritative training values in both internal spellings too,
+    # so reloading the exported config cannot pick up stale source fields.
+    for key in _DSV4_ROPE_EXPORT_KEYS:
+        value = training_config.get(key)
+        if value is not None:
+            runtime_config[key] = deepcopy(value)
+            variant_config[key] = deepcopy(value)
 
 
 def _rewrite_standalone_block_runtime_config(
@@ -4270,11 +4429,37 @@ def _rewrite_standalone_block_runtime_config(
                     f"{launcher_target_layer_ids} imply {expected_vllm_ids}"
                 )
         elif saved_layer_ids not in (None, launcher_target_layer_ids):
-            raise ValueError(
-                "Cannot safely migrate standalone checkpoint target_layer_ids "
-                f"{saved_layer_ids}: source config has no explicit vLLM auxiliary "
-                f"IDs and launcher expects {launcher_target_layer_ids}"
+            depth = _target_depth_for_layer_validation(trainer)
+            child_keys = tuple(
+                dict.fromkeys(
+                    (
+                        "dflash_config",
+                        f"{backend_type}_config",
+                        "dspark_config",
+                        "dsv4_dspark_config",
+                        "eagle_config",
+                    )
+                )
             )
+            resolved_saved = resolve_checkpoint_layer_ids(
+                training_config,
+                num_hidden_layers=depth,
+                child_keys=child_keys,
+            )
+            legacy_saved_ids = (
+                depth is None
+                and str(backend_type).strip().lower() == "dsv4_dspark"
+                and saved_layer_ids == expected_vllm_ids
+            )
+            if not legacy_saved_ids and (
+                resolved_saved is None
+                or list(resolved_saved.decoder_ids) != launcher_target_layer_ids
+            ):
+                raise ValueError(
+                    "Cannot safely migrate standalone checkpoint target_layer_ids "
+                    f"{saved_layer_ids}: source config has no explicit vLLM auxiliary "
+                    f"IDs and launcher expects {launcher_target_layer_ids}"
+                )
         # save_pretrained may have serialized a released speculators config whose
         # target_layer_ids were copied verbatim from output-index aux IDs. The
         # standalone launcher's decoder IDs are authoritative for this run.
@@ -4443,6 +4628,7 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["norm_topk_prob"] = norm_topk_prob
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
+        _sync_dsv4_runtime_rope_config(runtime_config, variant_config, training_config)
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
@@ -4456,6 +4642,10 @@ def _rewrite_standalone_block_runtime_config(
         dflash_config["target_layer_ids"] = runtime_target_layer_ids
         if variant_child_key:
             variant_config["target_layer_ids"] = runtime_target_layer_ids
+        if backend_type == "dsv4_dspark":
+            # vLLM CUDA/Ascend DeepSeek-V4 DSpark loaders read this top-level
+            # field directly; keep it in sync with the authoritative selection.
+            runtime_config["dspark_target_layer_ids"] = runtime_target_layer_ids
 
     DrafterBaseTrainer._atomic_json_dump(runtime_config, config_path)
 

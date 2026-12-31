@@ -58,7 +58,10 @@ from verl_speco.producer.target_config import (
     resolve_local_num_hidden_layers,
     resolve_strict_local_num_hidden_layers,
 )
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    normalize_standalone_layer_ids,
+    resolve_checkpoint_layer_ids,
+)
 
 
 def _local_ip() -> str:
@@ -121,6 +124,9 @@ _ALGORITHM_BLOCK_SIZE_KEYS = {
     "LILICORR": "actor_rollout_ref.rollout.drafter.training.lilicorr_block_size",
     "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_block_size",
 }
+_DSV4_NUM_TARGET_LAYERS_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_num_target_layers"
+)
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
 _BATCH_SIZE_PER_GPU_KEY = (
     "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu"
@@ -389,6 +395,101 @@ def _parse_layer_ids(
     return result
 
 
+@lru_cache(maxsize=1)
+def _default_dsv4_num_target_layers() -> int:
+    node = OmegaConf.load(_PRODUCER_CONFIG_PATH)
+    value = OmegaConf.select(node, _DSV4_NUM_TARGET_LAYERS_KEY, default=3)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{_DSV4_NUM_TARGET_LAYERS_KEY} must be a positive integer")
+    return int(value)
+
+
+def _local_drafter_config(training_args: Sequence[str]) -> dict[str, Any]:
+    """Read a local drafter checkpoint config for layer-ID inheritance hints."""
+
+    raw_path = _find_override(training_args, _DRAFTER_PATH_KEY, normalize_key=True)
+    model_path = _strip_quotes(raw_path or "")
+    if not model_path:
+        return {}
+    config_path = Path(model_path) / "config.json"
+    try:
+        if not config_path.is_file():
+            return {}
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _checkpoint_target_layer_ids(
+    training_args: Sequence[str], num_hidden_layers: int | None
+) -> tuple[int, ...] | None:
+    """Return decoder layer IDs declared by the local drafter checkpoint."""
+
+    config = _local_drafter_config(training_args)
+    if not config:
+        return None
+    resolved = resolve_checkpoint_layer_ids(config, num_hidden_layers=num_hidden_layers)
+    return None if resolved is None else resolved.decoder_ids
+
+
+def _checkpoint_num_context_layers(training_args: Sequence[str]) -> int | None:
+    config = _local_drafter_config(training_args)
+    if not config:
+        return None
+    candidates: list[Mapping[str, Any]] = [config]
+    for child_key in ("dflash_config", "dsv4_dspark_config"):
+        child = config.get(child_key)
+        if isinstance(child, Mapping):
+            candidates.append(child)
+    for candidate in candidates:
+        for key in ("num_context_layers", "dspark_num_target_layers"):
+            value = candidate.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                count = int(value)
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                return count
+    return None
+
+
+def _dsv4_default_target_layer_ids(
+    training_args: Sequence[str], num_hidden_layers: int | None
+) -> tuple[int, ...]:
+    checkpoint_ids = _checkpoint_target_layer_ids(training_args, num_hidden_layers)
+    if checkpoint_ids is not None:
+        return checkpoint_ids
+    if num_hidden_layers is None:
+        raise ValueError(
+            "Cannot derive default target_layer_ids for DSV4_DSPARK without the "
+            "target model depth. Provide a local target config.json "
+            "(num_hidden_layers) or set dsv4_dspark_target_layer_ids explicitly."
+        )
+    if (
+        _find_override(training_args, _DSV4_NUM_TARGET_LAYERS_KEY, normalize_key=True)
+        is not None
+    ):
+        num_target_layers = _positive_int_override(
+            training_args,
+            (_DSV4_NUM_TARGET_LAYERS_KEY,),
+            default=_default_dsv4_num_target_layers(),
+        )
+    else:
+        num_target_layers = (
+            _checkpoint_num_context_layers(training_args)
+            or _default_dsv4_num_target_layers()
+        )
+    if num_target_layers > num_hidden_layers:
+        raise ValueError(
+            f"{_DSV4_NUM_TARGET_LAYERS_KEY}={num_target_layers} exceeds the "
+            f"{num_hidden_layers}-layer target depth"
+        )
+    return tuple(range(num_hidden_layers - num_target_layers, num_hidden_layers))
+
+
 def _resolve_layer_ids(
     training_args: Sequence[str],
     algorithm: str,
@@ -432,6 +533,16 @@ def _resolve_layer_ids(
     target_ids = (
         producer_target_ids if producer_target_ids is not None else algorithm_target_ids
     )
+    if (
+        target_ids is None
+        and vllm_ids is None
+        and str(algorithm).strip().upper() == "DSV4_DSPARK"
+    ):
+        # DSV4 DSpark taps the target's last N decoder layers. Unlike the
+        # generic DFlash spread default, this depends on the target depth (and
+        # the checkpoint selection when present), so resolve it before the
+        # shared normalization/consumer override path.
+        target_ids = _dsv4_default_target_layer_ids(training_args, num_hidden_layers)
     normalized_target_ids, normalized_vllm_ids = normalize_standalone_layer_ids(
         algorithm,
         target_ids,
@@ -673,22 +784,48 @@ def _resolve_strict_local_depth(model_path: str) -> int | None:
     return resolve_strict_local_num_hidden_layers(model_path)
 
 
-def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
+def _target_final_layer_id(
+    model_path: str,
+    target_layer_ids: Sequence[int],
+    algorithm: str | None = None,
+) -> int:
     """Resolve the final transformer-layer output ID from a local HF config.
 
     The local read follows the canonical rule shared with the TQ Producer
     (``verl_speco.producer.target_config``); see issue #169. Non-local model ids
     keep the ``max(target_layer_ids) + 3`` fallback used by dry runs and model
-    registry entries.
+    registry entries (DSV4's auxiliary IDs are algorithm-specific and fail
+    closed instead).
 
     A local model directory whose ``config.json`` exists but exposes no usable
     positive ``num_hidden_layers`` is a hard error (see
     :func:`_resolve_strict_local_depth`); RFC #169 §5.4, §10.
     """
 
-    depth = _resolve_strict_local_depth(model_path)
+    is_dsv4 = str(algorithm or "").strip().upper() == "DSV4_DSPARK"
+    try:
+        depth = _resolve_strict_local_depth(model_path)
+    except ValueError as exc:
+        if not is_dsv4:
+            raise
+        raise ValueError(
+            "Cannot resolve the target final layer for DSV4_DSPARK: "
+            f"{exc}. Provide the target model path with a readable config.json "
+            "(num_hidden_layers) instead of relying on the registry fallback."
+        ) from exc
     if depth is not None:
         return depth
+
+    # The DSV4 family has no meaningful registry guess: the Qwen3 heuristic
+    # below would silently mis-size the capture plan for a DeepSeek target
+    # (aux IDs are algorithm-specific), so fail closed instead.
+    if is_dsv4:
+        raise ValueError(
+            "Cannot resolve the target final layer for DSV4_DSPARK: "
+            f"{Path(model_path) / 'config.json'} does not exist. Provide the "
+            "target model path with its config.json (num_hidden_layers) "
+            "instead of relying on the registry fallback."
+        )
 
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
@@ -1657,7 +1794,9 @@ def build_pipeline_commands(
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(
-                config.model_path, config.vllm_aux_hidden_state_layer_ids
+                config.model_path,
+                config.vllm_aux_hidden_state_layer_ids,
+                algorithm=config.algorithm,
             )
             capture_layer_ids = _vllm_capture_layer_ids(
                 config.vllm_aux_hidden_state_layer_ids, final_layer_id
