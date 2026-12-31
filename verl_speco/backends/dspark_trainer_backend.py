@@ -14,9 +14,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from copy import deepcopy
-from typing import Any, Optional, cast
+from typing import Any, Callable, Optional, cast
 
 import torch
 import torch.nn.functional as F
@@ -151,6 +152,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.lk_loss_alpha = float(lk_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
+        for name, value in (
+            ("ce_loss_alpha", self.ce_loss_alpha),
+            ("l1_loss_alpha", self.l1_loss_alpha),
+            ("lk_loss_alpha", self.lk_loss_alpha),
+            ("confidence_head_alpha", self.confidence_head_alpha),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"{name} must be finite and non-negative, got {value!r}"
+                )
         self.l1_chunk_size = int(l1_chunk_size or 0)
         self.distribution_loss_impl = str(distribution_loss_impl).lower()
         if self.distribution_loss_impl not in {"auto", "fused", "eager"}:
@@ -220,6 +231,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self.debug_log_first_n = max(int(debug_log_first_n), 0)
         self.debug_log_interval = max(int(debug_log_interval), 1)
         self._debug_forward_count = 0
+        self._last_loss_terms: Optional[dict[str, dict[str, Any]]] = None
 
     def _use_fused_distribution_loss(self, device: torch.device) -> bool:
         if self.distribution_loss_impl == "eager":
@@ -601,6 +613,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_draft_log_probs: Optional[torch.Tensor] = None,
         active_target_logits: Optional[torch.Tensor] = None,
         preselected_lk_weight: Optional[torch.Tensor] = None,
+        loss_statistics_reducer: Optional[
+            Callable[[torch.Tensor], tuple[torch.Tensor, int]]
+        ] = None,
+        loss_statistics_zero: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -871,12 +887,19 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 )
         kl_weight = diagnostic_count.new_zeros(())
         if self.lk_loss_alpha > 0 and self.lk_loss_type == "adaptive_hybrid":
-            mean_acceptance = acceptance_sum / diagnostic_count.clamp_min(1.0)
-            kl_weight = (
-                torch.exp(-self.lk_hybrid_eta * mean_acceptance.detach())
-                if preselected_lk_weight is None
-                else preselected_lk_weight.detach()
-            )
+            if preselected_lk_weight is not None:
+                kl_weight = preselected_lk_weight.detach()
+            else:
+                acceptance_target = acceptance_sum.detach()
+                count_target = diagnostic_count.detach()
+                if loss_statistics_reducer is not None:
+                    stats = torch.stack([acceptance_target, count_target])
+                    if loss_statistics_zero:
+                        stats = torch.zeros_like(stats)
+                    reduced_stats, _ = loss_statistics_reducer(stats)
+                    acceptance_target, count_target = reduced_stats.unbind()
+                mean_acceptance = acceptance_target / count_target.clamp_min(1.0)
+                kl_weight = torch.exp(-self.lk_hybrid_eta * mean_acceptance).detach()
             lk_sum = (
                 kl_weight * weighted_forward_kl_sum
                 + (1.0 - kl_weight) * weighted_tv_sum
@@ -1028,12 +1051,18 @@ class DSparkTrainingModel(DFlashTrainingModel):
         preselected_lk_scale: Optional[torch.Tensor] = None,
         preselected_ce_scale: Optional[torch.Tensor] = None,
         preselected_restricted_vocab: Optional[torch.Tensor] = None,
+        preselected_loss_term_denominators: Optional[dict[str, torch.Tensor]] = None,
         specopd_batch: Optional[dict] = None,
         dpace_anchor_count: Optional[torch.Tensor] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
         separate_lattice_loss: bool = False,
+        loss_statistics_reducer: Optional[
+            Callable[[torch.Tensor], tuple[torch.Tensor, int]]
+        ] = None,
+        loss_statistics_zero: bool = False,
     ):
+        self._last_loss_terms = None
         if separate_lattice_loss:
             raise ValueError("Separate lattice loss is only supported by LiLiCorr")
         if preselected_selector_scale is not None:
@@ -1115,6 +1144,24 @@ class DSparkTrainingModel(DFlashTrainingModel):
             or (self.confidence_head_alpha > 0 and preselected_confidence_scale is None)
         ):
             raise ValueError("Invalid preselected D-PACE numerator scales")
+        if preselected_loss_term_denominators is not None:
+            if (
+                not isinstance(preselected_loss_term_denominators, dict)
+                or not preselected_loss_term_denominators
+            ):
+                raise ValueError("Invalid preselected loss term denominators")
+            for name, denominator in preselected_loss_term_denominators.items():
+                if (
+                    not isinstance(name, str)
+                    or not torch.is_tensor(denominator)
+                    or denominator.numel() != 1
+                    or denominator.device != device
+                    or not bool(torch.isfinite(denominator).all())
+                    or not bool((denominator > 0).all())
+                ):
+                    raise ValueError(
+                        f"Invalid preselected loss term denominator for {name!r}"
+                    )
         self._debug_forward_count += 1
         if label_ids is None:
             label_ids = input_ids
@@ -1308,6 +1355,15 @@ class DSparkTrainingModel(DFlashTrainingModel):
         if active_targets.numel() == 0:
             # Preserve zero-gradient paths through the backbone and optional
             # heads so other ranks can safely reduce a nonempty batch.
+            if (
+                self.lk_loss_alpha > 0
+                and self.lk_loss_type == "adaptive_hybrid"
+                and preselected_lk_weight is None
+                and loss_statistics_reducer is not None
+            ):
+                loss_statistics_reducer(
+                    torch.zeros(2, dtype=torch.float32, device=device)
+                )
             dummy_hidden = torch.nan_to_num(
                 flat_hidden[:1], nan=0.0, posinf=0.0, neginf=0.0
             )
@@ -1565,7 +1621,24 @@ class DSparkTrainingModel(DFlashTrainingModel):
                             )
                         ),
                         preselected_lk_weight=preselected_lk_weight,
+                        loss_statistics_reducer=loss_statistics_reducer,
+                        loss_statistics_zero=loss_statistics_zero,
                     )
+                else:
+                    if (
+                        self.lk_loss_alpha > 0
+                        and self.lk_loss_type == "adaptive_hybrid"
+                        and preselected_lk_weight is None
+                        and loss_statistics_reducer is not None
+                    ):
+                        # Keep the adaptive-hybrid acceptance collective in
+                        # lockstep on ranks without distribution rows (for
+                        # example padding or all-invalid anchors). The returned
+                        # weight is irrelevant because this rank has zero LK
+                        # numerator and denominator.
+                        loss_statistics_reducer(
+                            torch.zeros(2, dtype=torch.float32, device=device)
+                        )
                 if preselected_ce_scale is None:
                     l1_loss = (
                         local_l1_sum / local_l1_den.clamp(min=1e-6)
@@ -1780,6 +1853,84 @@ class DSparkTrainingModel(DFlashTrainingModel):
             diagnostics["vat/ce_loss"] = (
                 local_ploss_sum / local_ce_den.clamp_min(1e-6)
             ).detach()
+
+        # Expose additive CE/L1/LK/confidence terms so the trainer can
+        # all-reduce each term's own denominator.  VAT/Draft-OPD and the
+        # legacy scaled reference-part path keep their existing objective.
+        preselected_scaling = any(
+            value is not None
+            for value in (
+                preselected_confidence_scale,
+                preselected_l1_scale,
+                preselected_lk_scale,
+                preselected_ce_scale,
+            )
+        )
+        if (
+            self.vat_objective is None
+            and self.opd_objective is None
+            and (
+                preselected_loss_term_denominators is not None
+                or (not preselected_scaling and preselected_lk_weight is None)
+            )
+        ):
+            empty_active = active_targets.numel() == 0
+
+            def _term(
+                name: str,
+                numerator: torch.Tensor,
+                local_denominator: torch.Tensor,
+                weight: float,
+            ) -> dict[str, Any]:
+                if preselected_loss_term_denominators is not None:
+                    if name not in preselected_loss_term_denominators:
+                        raise ValueError(
+                            f"Missing preselected denominator for loss term {name!r}"
+                        )
+                    return {
+                        "numerator": numerator,
+                        "denominator": preselected_loss_term_denominators[
+                            name
+                        ].detach(),
+                        "weight": weight,
+                        "denominator_floor": 0.0,
+                    }
+                return {
+                    "numerator": numerator,
+                    "denominator": local_denominator.detach(),
+                    "weight": weight,
+                }
+
+            loss_terms: dict[str, dict[str, Any]] = {
+                "ce": _term(
+                    "ce",
+                    loss if empty_active else local_ploss_sum,
+                    local_ce_den,
+                    self.ce_loss_alpha,
+                )
+            }
+            if self.l1_loss_alpha > 0:
+                loss_terms["l1"] = _term(
+                    "l1",
+                    loss if empty_active else local_l1_sum,
+                    local_l1_den,
+                    self.l1_loss_alpha,
+                )
+            if self.lk_loss_alpha > 0:
+                loss_terms["lk"] = _term(
+                    "lk",
+                    loss if empty_active else local_lk_sum,
+                    local_lk_den,
+                    self.lk_loss_alpha,
+                )
+            if self.confidence_loss_enabled:
+                loss_terms["confidence"] = _term(
+                    "confidence",
+                    loss if empty_active else local_conf_sum,
+                    local_conf_den,
+                    self.confidence_head_alpha,
+                )
+            self._last_loss_terms = loss_terms
 
         if capture_sample_coverage:
             with torch.no_grad():
@@ -2576,12 +2727,38 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             "preselected_lk_scale",
             "preselected_ce_scale",
             "preselected_restricted_vocab",
+            "preselected_loss_term_denominators",
             "dpace_anchor_count",
         ):
             if key in batch:
                 anchor_kwargs[key] = batch[key]
         if batch.get("capture_sample_coverage"):
             target_norm_kwargs["capture_sample_coverage"] = True
+        owner: Any = model
+        seen: set[int] = set()
+        while owner is not None and id(owner) not in seen:
+            seen.add(id(owner))
+            inner = getattr(owner, "module", None)
+            if inner is None:
+                inner = getattr(owner, "_fsdp_wrapped_module", None)
+            if inner is None:
+                inner = getattr(owner, "_orig_mod", None)
+            if inner is not None and inner is not owner:
+                owner = inner
+                continue
+            break
+        if owner is None or not hasattr(owner, "_last_loss_terms"):
+            owner = None
+        reducer_kwargs = {}
+        if owner is not None:
+            reducer_kwargs = {
+                "loss_statistics_reducer": getattr(
+                    self, "_loss_statistics_reducer", None
+                ),
+                "loss_statistics_zero": bool(
+                    getattr(self, "_loss_statistics_zero", False)
+                ),
+            }
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states,
@@ -2596,12 +2773,17 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             label_mask=batch.get("label_mask"),
             **anchor_kwargs,
             **target_norm_kwargs,
+            **reducer_kwargs,
         )
+        loss_terms = None
+        if owner is not None:
+            loss_terms = owner._last_loss_terms
+            owner._last_loss_terms = None
         local_num_tokens = diagnostics.get("ce_weighted_token_count")
         if not torch.is_tensor(local_num_tokens):
             local_num_tokens = count_pp.sum()
         local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
-        return {
+        result = {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": loss
             if "preselected_ce_scale" in batch
@@ -2619,3 +2801,6 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 for key, value in diagnostics.items()
             },
         }
+        if loss_terms is not None:
+            result["loss_terms"] = loss_terms
+        return result

@@ -1122,7 +1122,7 @@ def test_owned_file_training_matches_full_batch_optimizer(tmp_path, monkeypatch,
     assert token_counts["window_train_input_positions"] > 0
     assert token_counts["window_statistics_input_positions"] == (
         token_counts["window_train_input_positions"]
-        * (int(bool(confidence_alpha or lk_type == "adaptive_hybrid" or position_weight == "dpace"))
+        * (int(bool(l1_alpha or lk_alpha or confidence_alpha or position_weight == "dpace"))
            + int(loss_mode == "sampled_ce" and negatives > 0)))
     if loss_mode == "sampled_ce":
         assert torch.equal(torch.random.get_rng_state(), baseline_rng)
