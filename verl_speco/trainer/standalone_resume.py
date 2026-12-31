@@ -31,6 +31,11 @@ from typing import Any, Callable, Iterable, Mapping
 
 import torch
 
+from verl_speco.trainer.feature_store import (
+    discover_jsonl_shards,
+    is_jsonl_sidecar_name,
+)
+
 RESUME_METADATA_NAME = "standalone_resume.json"
 CONSUMED_SEQUENCE_NAME = "consumed_sequence_nos.pt"
 CONSUMED_GZIP_NAME = "consumed_sequence_nos.i64.gz"
@@ -44,6 +49,7 @@ _CHUNK_ENTRIES = 131_072
 _HASH_FULL_LIMIT_BYTES = 64 * 1024 * 1024
 _HASH_CHUNK_BYTES = 64 * 1024
 _HASH_SAMPLE_COUNT = 6
+JSONL_FINGERPRINT_FORMATS = frozenset({"jsonl_token_replay", "directory"})
 
 
 def normalize_standalone_training_plan(plan: Any) -> Any:
@@ -327,13 +333,48 @@ def _read_compressed_sequences(
     return consumed
 
 
+def _normalized_feature_store_type(feature_store_type: Any) -> str:
+    return (
+        feature_store_type.strip().lower()
+        if isinstance(feature_store_type, str)
+        else ""
+    )
+
+
+def _resume_feature_store_type(
+    saved_fingerprint: Any, feature_store_type: str | None
+) -> str | None:
+    if feature_store_type is not None:
+        return feature_store_type
+    if (
+        isinstance(saved_fingerprint, Mapping)
+        and saved_fingerprint.get("format") == "jsonl_token_replay"
+    ):
+        return "jsonl_token_replay"
+    return None
+
+
 def build_input_fingerprint(
     path: str | os.PathLike[str],
     *,
     include_content_hash: bool = True,
+    feature_store_type: str | None = None,
 ) -> dict[str, Any]:
     input_path = Path(path).resolve()
+    normalized_store_type = _normalized_feature_store_type(feature_store_type)
     if input_path.is_dir():
+        if normalized_store_type in {"jsonl_token_replay", "jsonl"}:
+            jsonl_files = discover_jsonl_shards(input_path, require_shards=True)
+            if not jsonl_files:
+                raise FileNotFoundError(f"No JSONL file found at {input_path}")
+            return {
+                "path": str(input_path),
+                "format": "jsonl_token_replay",
+                "files": {
+                    file_path.name: _file_content_fingerprint(file_path)
+                    for file_path in jsonl_files
+                },
+            }
         metadata_path = input_path / "metadata.json"
         manifest_path = input_path / "manifest.jsonl"
         if metadata_path.is_file() and manifest_path.is_file():
@@ -368,7 +409,7 @@ def build_input_fingerprint(
                 "files": fingerprints,
                 "shards": shard_fingerprints,
             }
-        jsonl_files = sorted(input_path.glob("*.jsonl"))
+        jsonl_files = discover_jsonl_shards(input_path, require_shards=False)
         if jsonl_files:
             return {
                 "path": str(input_path),
@@ -379,7 +420,9 @@ def build_input_fingerprint(
                 },
             }
         directory_files = sorted(
-            file_path for file_path in input_path.rglob("*") if file_path.is_file()
+            file_path
+            for file_path in input_path.rglob("*")
+            if file_path.is_file() and not is_jsonl_sidecar_name(file_path.name)
         )
         return {
             "path": str(input_path),
@@ -394,6 +437,15 @@ def build_input_fingerprint(
     from verl_speco.producer.input_reader import detect_input_format
 
     stat = input_path.stat()
+    if normalized_store_type in {
+        "jsonl_token_replay",
+        "jsonl",
+    } and is_jsonl_sidecar_name(input_path.name):
+        raise ValueError(
+            "A JSONL producer/consumer sidecar cannot be used as training input: "
+            f"{input_path}. Pass the training shard instead, or point "
+            "feature_store.path at the directory so sidecars are filtered."
+        )
     fingerprint = {
         "parser_format": detect_input_format(input_path),
         "path": str(input_path),
@@ -827,23 +879,18 @@ def save_standalone_resume(
         raise
 
 
-def load_standalone_resume(
+def load_standalone_resume_metadata(
     checkpoint_path: str | os.PathLike[str] | None,
-    *,
-    input_path: str | os.PathLike[str] | None = None,
-    input_fingerprint: Mapping[str, Any] | None = None,
-    current_fingerprint: dict[str, Any] | None = None,
-) -> tuple[set[int], dict[str, Any] | None]:
-    if input_fingerprint is None:
-        input_fingerprint = current_fingerprint
+) -> dict[str, Any] | None:
+    """Read and validate resume metadata without loading consumed progress."""
     if not checkpoint_path:
-        return set(), None
+        return None
     checkpoint_dir = Path(checkpoint_path)
     metadata_path = checkpoint_dir / RESUME_METADATA_NAME
     if metadata_path.is_symlink():
         raise ValueError("Standalone resume metadata must not be a symlink")
     if not metadata_path.is_file():
-        return set(), None
+        return None
     with regular_file(metadata_path) as stream:
         metadata = json.load(stream)
     if not isinstance(metadata, dict):
@@ -860,13 +907,20 @@ def load_standalone_resume(
     }:
         raise ValueError(f"Unsupported standalone resume metadata: {metadata_path}")
     saved_fingerprint = metadata.get("input_fingerprint")
-    saved_identity = None
+    if saved_fingerprint is not None:
+        if not isinstance(saved_fingerprint, Mapping):
+            raise ValueError(f"Invalid standalone input fingerprint in {metadata_path}")
+        if "format" in saved_fingerprint and not isinstance(
+            saved_fingerprint["format"], str
+        ):
+            raise ValueError(
+                f"Invalid standalone input fingerprint format in {metadata_path}"
+            )
     if "input_content_identity" in metadata:
         saved_identity = validate_input_identity(metadata["input_content_identity"])
-        if (
-            not isinstance(saved_fingerprint, dict)
-            or input_content_identity(saved_fingerprint) != saved_identity
-        ):
+        if not isinstance(saved_fingerprint, Mapping):
+            raise ValueError("Standalone input fingerprint is missing")
+        if input_content_identity(saved_fingerprint) != saved_identity:
             raise ValueError(
                 "Standalone saved input identity conflicts with its fingerprint"
             )
@@ -892,13 +946,13 @@ def load_standalone_resume(
     else:
         expected_name = CONSUMED_GZIP_NAME if compressed else CONSUMED_SEQUENCE_NAME
         valid_name = tensor_name == expected_name
-    if not valid_name:
+    if not isinstance(tensor_name, str) or not valid_name:
         raise ValueError(f"Invalid consumed sequence file in {metadata_path}")
     if compressed and metadata.get("consumed_sequence_codec") != _COMPRESSED_CODEC:
         raise ValueError(f"Unsupported compressed resume codec in {metadata_path}")
     tensor_path = checkpoint_dir / tensor_name
-    if tensor_path.is_symlink():
-        raise ValueError("Standalone resume tensor must not be a symlink")
+    if tensor_path.is_symlink() or not tensor_path.is_file():
+        raise ValueError("Standalone resume tensor must be a regular file")
     if compressed:
         _validate_compressed_progress(tensor_path, metadata)
     expected_sha256 = metadata.get("consumed_sequence_sha256")
@@ -907,6 +961,36 @@ def load_standalone_resume(
         not isinstance(expected_sha256, str) or len(expected_sha256) != 64
     ):
         raise ValueError(f"Invalid consumed sequence checksum in {metadata_path}")
+    return metadata
+
+
+def load_standalone_resume(
+    checkpoint_path: str | os.PathLike[str] | None,
+    *,
+    input_path: str | os.PathLike[str] | None = None,
+    input_fingerprint: Mapping[str, Any] | None = None,
+    current_fingerprint: dict[str, Any] | None = None,
+    feature_store_type: str | None = None,
+) -> tuple[set[int], dict[str, Any] | None]:
+    if input_fingerprint is None:
+        input_fingerprint = current_fingerprint
+    metadata = load_standalone_resume_metadata(checkpoint_path)
+    if metadata is None or not checkpoint_path:
+        return set(), None
+    checkpoint_dir = Path(checkpoint_path)
+    saved_fingerprint = metadata.get("input_fingerprint")
+    saved_identity = (
+        metadata.get("input_content_identity")
+        if "input_content_identity" in metadata
+        else None
+    )
+    version = metadata["schema_version"]
+    tensor_name = metadata["consumed_sequence_file"]
+    compressed = version == _COMPRESSED_SCHEMA_VERSION or (
+        version == _IMMUTABLE_SCHEMA_VERSION and metadata["storage_format"] == "gzip"
+    )
+    tensor_path = checkpoint_dir / tensor_name
+    expected_sha256 = metadata.get("consumed_sequence_sha256")
     # Hash and deserialize the same private snapshot. The named source may be
     # replaced or modified after it is opened, including by another local job.
     with (
@@ -944,7 +1028,11 @@ def load_standalone_resume(
         else:
             assert input_path is not None
             current_fingerprint = build_input_fingerprint(
-                input_path, include_content_hash=include_content_hash
+                input_path,
+                include_content_hash=include_content_hash,
+                feature_store_type=_resume_feature_store_type(
+                    saved_fingerprint, feature_store_type
+                ),
             )
         validate_resume_input_fingerprint(metadata, current_fingerprint)
     return consumed, metadata
@@ -952,18 +1040,34 @@ def load_standalone_resume(
 
 def validate_resume_input_fingerprint(metadata, fingerprint):
     """Validate a remotely supplied input against already verified resume metadata."""
+    _reject_unverifiable_legacy_sidecar_cursor(metadata)
     saved = metadata.get("input_fingerprint")
     identity = metadata.get("input_content_identity")
     current = dict(fingerprint)
-    if isinstance(saved, dict) and saved.get("format") in {
-        "jsonl_token_replay",
-        "directory",
-    }:
+    validate_legacy_manifest_jsonl_transition(saved, current)
+    if isinstance(saved, dict) and _is_jsonl_fingerprint_format(saved.get("format")):
         if _fingerprint_identity(saved) != _fingerprint_identity(current):
             raise ValueError(
                 "Standalone resume input file changed since the checkpoint was saved"
             )
         return
+    if (
+        isinstance(saved, dict)
+        and saved.get("format") == "standalone_raw_hidden"
+        and current.get("format") != "standalone_raw_hidden"
+    ):
+        if current.get("format") == "jsonl_token_replay":
+            raise ValueError(
+                "Checkpoint fingerprint has format 'standalone_raw_hidden', "
+                "which only covers metadata.json and manifest.jsonl and cannot "
+                "verify JSONL replay shards for 'jsonl_token_replay'. Exact "
+                "resume cannot be established; start a fresh run or write a "
+                "new checkpoint with the updated code."
+            )
+        raise ValueError(
+            "Standalone resume input file changed since the checkpoint was saved: "
+            f"saved={saved!r}, current={current!r}"
+        )
     if (
         isinstance(saved, dict)
         and saved.get("format") == "standalone_raw_hidden"
@@ -974,6 +1078,11 @@ def validate_resume_input_fingerprint(metadata, fingerprint):
                 "Standalone resume input file changed since the checkpoint was saved"
             )
     if isinstance(saved, dict) and saved.get("format") is None:
+        if current.get("format") is not None:
+            raise ValueError(
+                "Standalone resume input file changed since the checkpoint was saved: "
+                f"saved={saved!r}, current={current!r}"
+            )
         saved_parser = saved.get("parser_format")
         current_parser = current.get("parser_format")
 
@@ -1028,13 +1137,18 @@ def validate_resume_input_fingerprint(metadata, fingerprint):
 __all__ = [
     "CONSUMED_SEQUENCE_NAME",
     "CONSUMED_GZIP_NAME",
+    "JSONL_FINGERPRINT_FORMATS",
     "RESUME_METADATA_NAME",
     "build_input_fingerprint",
+    "has_unverifiable_legacy_sidecar_cursor",
+    "input_fingerprint_identity",
     "load_standalone_resume",
+    "load_standalone_resume_metadata",
     "normalize_standalone_training_plan",
     "parse_bool_setting",
     "resolve_resume_trainer_state",
     "save_standalone_resume",
+    "validate_legacy_manifest_jsonl_transition",
     "validate_standalone_loader_config",
 ]
 
@@ -1061,10 +1175,106 @@ def _file_content_fingerprint(file_path: Path) -> dict[str, Any]:
     return {"size_bytes": size, "sha256": digest.hexdigest()}
 
 
+def _is_jsonl_fingerprint_format(value: Any) -> bool:
+    return isinstance(value, str) and value in JSONL_FINGERPRINT_FORMATS
+
+
 def _fingerprint_identity(fingerprint: dict[str, Any]) -> dict[str, Any]:
     """Fields that must match on resume; the mount path is informational only."""
 
-    return {key: value for key, value in fingerprint.items() if key != "path"}
+    identity = {key: value for key, value in fingerprint.items() if key != "path"}
+    if _is_jsonl_fingerprint_format(identity.get("format")):
+        files = identity.get("files")
+        if isinstance(files, Mapping):
+            # Checkpoints written before sidecar filtering included producer
+            # logs in this map. They were never replay inputs, so removing them
+            # preserves the file digest identity without resuming wrong samples.
+            # Directory fingerprints key files by their relative path, so the
+            # basename predicate also removes nested sidecars.
+            identity["files"] = {
+                name: value
+                for name, value in files.items()
+                if not is_jsonl_sidecar_name(name)
+            }
+    return identity
+
+
+def validate_legacy_manifest_jsonl_transition(saved: Any, current: Any) -> None:
+    """Reject legacy manifest-only JSONL fingerprints for directory replay.
+
+    Older checkpoints for a JSONL directory that contained ``manifest.jsonl``
+    (and no ``metadata.json``) recorded a single-file JSONL fingerprint of
+    ``manifest.jsonl`` only, even if other ``*.jsonl`` shards were present at
+    the time. Because no record in the legacy checkpoint proves that
+    ``manifest.jsonl`` was the sole shard when the checkpoint was saved,
+    deleted or added shards cannot be detected from the current directory
+    state and exact resume cannot be established.
+    """
+
+    if not isinstance(saved, Mapping) or not isinstance(current, Mapping):
+        return
+    if saved.get("format") is not None:
+        return
+    if current.get("format") != "jsonl_token_replay":
+        return
+    saved_path = saved.get("path")
+    if not isinstance(saved_path, str) or Path(saved_path).name != "manifest.jsonl":
+        return
+    saved_parser = saved.get("parser_format")
+    if saved_parser is not None and saved_parser != "jsonl":
+        return
+    files = current.get("files")
+    shard_detail = (
+        f" Current JSONL shards: {sorted(map(str, files))}."
+        if isinstance(files, Mapping)
+        else ""
+    )
+    raise ValueError(
+        "Legacy checkpoint fingerprint recorded only manifest.jsonl as a "
+        "single file, which cannot verify whether other JSONL shards existed "
+        "in the directory when the checkpoint was saved (for example, a shard "
+        "that was later deleted). Exact resume cannot be established; start a "
+        f"fresh run or write a new checkpoint with the updated code.{shard_detail}"
+    )
+
+
+def _fingerprint_has_jsonl_sidecars(fingerprint: Any) -> bool:
+    """Return whether a saved fingerprint contains reserved JSONL sidecars."""
+
+    if not isinstance(fingerprint, Mapping):
+        return False
+    if not _is_jsonl_fingerprint_format(fingerprint.get("format")):
+        return False
+    files = fingerprint.get("files")
+    if not isinstance(files, Mapping):
+        return False
+    return any(is_jsonl_sidecar_name(name) for name in files)
+
+
+def has_unverifiable_legacy_sidecar_cursor(metadata: Any) -> bool:
+    """Return whether a legacy sidecar fingerprint also carries a file-store cursor."""
+
+    if not isinstance(metadata, Mapping):
+        return False
+    return _fingerprint_has_jsonl_sidecars(
+        metadata.get("input_fingerprint")
+    ) and isinstance(metadata.get("data_progress"), Mapping)
+
+
+def _reject_unverifiable_legacy_sidecar_cursor(metadata: Any) -> None:
+    if has_unverifiable_legacy_sidecar_cursor(metadata):
+        raise ValueError(
+            "Legacy checkpoint fingerprint contains JSONL sidecar entries and "
+            "a file-store batch cursor. The old cursor cannot be verified "
+            "against the filtered sample order; start a fresh run or write a "
+            "new checkpoint with the updated code."
+        )
+
+
+def input_fingerprint_identity(fingerprint: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the Path-independent, sidecar-normalized input identity."""
+
+    return _fingerprint_identity(dict(fingerprint))
 
 
 def validate_standalone_loader_config(
