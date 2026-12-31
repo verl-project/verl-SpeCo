@@ -932,6 +932,7 @@ class DrafterBaseTrainer:
         self._pending_publish_ready = False
         self.model: Any = None
         self.optimizer: Any = None
+        self.lr_schedule_plan: dict[str, int | float] | None = None
         self.lr_scheduler: Any = None
         self.drafter_train_config = None
         self._pending_target_lm_head_weight: Any = None
@@ -2443,6 +2444,29 @@ class DrafterBaseTrainer:
             if restored_trainer_state is not None
             else None
         )
+        if "_standalone_max_steps" in drafter_train_config:
+            from verl_speco.backends.lr_scheduler import resolve_standalone_lr_plan
+
+            saved_epoch = resume_state.get("lr_scheduler_last_epoch")
+            if saved_epoch is not None and (
+                type(saved_epoch) is not int or saved_epoch != resume_optimizer_steps
+            ):
+                raise ValueError(
+                    "Checkpoint scheduler last_epoch disagrees with optimizer steps"
+                )
+            self.lr_schedule_plan = resolve_standalone_lr_plan(
+                drafter_train_config,
+                resume_state.get("lr_schedule_plan"),
+                scheduler_state if isinstance(scheduler_state, dict) else {},
+            )
+            with open_dict(drafter_train_config):
+                drafter_train_config.update(self.lr_schedule_plan)
+            if (
+                str(drafter_train_config.get("speculative_algorithm")).strip().upper()
+                == "DSPINE"
+            ):
+                # DSpine also uses the scheduler warmup for its refinement loss.
+                raw_model.warmup_steps = self.lr_schedule_plan["lr_warmup_steps"]
         if rebuild_scheduler:
             self.lr_scheduler = self._build_resumed_lr_scheduler(
                 drafter_train_config, scheduler_state
@@ -2468,6 +2492,7 @@ class DrafterBaseTrainer:
                         "decay_steps",
                         "warmup_steps",
                         "min_lr_ratio",
+                        "num_cycles",
                     ):
                         if key in scheduler_state and hasattr(self.lr_scheduler, key):
                             current = getattr(self.lr_scheduler, key)
@@ -3340,7 +3365,7 @@ class DrafterBaseTrainer:
         metadata_path = os.path.join(checkpoint_path, "metadata.json")
         buffer_state = self._speco_checkpoint_buffer_state()
         buffer_state_file = "buffer_state.pt" if buffer_state is not None else None
-        trainer_state = {
+        trainer_state: dict[str, Any] = {
             "version": 2,
             "optimizer_steps_total": int(self.optimizer_steps_total),
             "training_steps": int(self.training_steps),
@@ -3355,6 +3380,10 @@ class DrafterBaseTrainer:
                 else None
             ),
         }
+
+        lr_schedule_plan = getattr(self, "lr_schedule_plan", None)
+        if lr_schedule_plan is not None:
+            trainer_state["lr_schedule_plan"] = dict(lr_schedule_plan)
 
         def _write_full_checkpoint():
             write_started = time.perf_counter()

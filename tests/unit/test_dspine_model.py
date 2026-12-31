@@ -1145,3 +1145,8 @@ def test_dspine_parallel_strategy_rejects_sharded_multirank_before_training():
         _validate_dspine_parallelism(config, 1)
         with pytest.raises(ValueError, match="strategy=ddp"):
             _validate_dspine_parallelism(config, 2)
+
+
+def test_dspine_nullable_lr_defaults(model):
+    wrapper = _training_wrapper(model, lr_decay_steps=None, lr_warmup_steps=None)
+    assert wrapper.warmup_steps == 0

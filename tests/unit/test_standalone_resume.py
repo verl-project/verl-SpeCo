@@ -1696,14 +1696,32 @@ def test_resume_rejects_relocated_input_using_a_different_parser(tmp_path, legac
         validate_resume_input_fingerprint(metadata, build_input_fingerprint(different, include_content_hash=True))
 
 
-@pytest.mark.parametrize("key,value", [("step", 200), ("num_cycles", 1.0)])
-def test_resume_recipe_tracks_effective_cosine_parameters(key, value):
-    from verl_speco.trainer.draft_training_loop import _standalone_recipe, _validate_resume_training_plan
-    cfg = {"lr_scheduler_type": "cosine", "step": 100}
+@pytest.mark.parametrize("store", ["tq", "ray_reference"])
+def test_resume_recipe_allows_cosine_plan_overrides(store, monkeypatch):
+    from verl_speco.trainer import draft_training_loop as loop
+
+    _standalone_recipe = loop._standalone_recipe
+    cfg = {"lr_scheduler_type": "cosine", "step": 100, "feature_store": {"type": store}}
     recipe = _standalone_recipe(cfg, None)
     assert recipe == _standalone_recipe({**cfg, "num_cycles": None}, None)
-    with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan({"optimizer_step": 1, "training_plan": {"recipe": recipe}}, {"recipe": _standalone_recipe({**cfg, key: value}, None)})
+    metadata = {"optimizer_step": 1, "training_plan": {"recipe": recipe}}
+    cfg.update(
+        lr_decay_steps=200,
+        lr_warmup_steps=5,
+        min_lr_ratio=0.2,
+        num_cycles=1.0,
+        step=200,
+    )
+    monkeypatch.setattr(loop, "load_standalone_resume", lambda *args, **kwargs: ({0}, metadata))
+    loop._load_resume_across_ranks(
+        None, None, {"recipe": _standalone_recipe(cfg, None)}, 1, feature_store_type=store
+    )
+    for key, value in (("lr", 0.01), ("weight_decay", 0.2)):
+        changed = _standalone_recipe({**cfg, key: value}, None)
+        with pytest.raises(ValueError, match="training plan changed"):
+            loop._load_resume_across_ranks(
+                None, None, {"recipe": changed}, 1, feature_store_type=store
+            )
 
 
 
@@ -2406,6 +2424,69 @@ def test_epoch_async_writer_captures_named_path_and_step_mode_is_unchanged(tmp_p
     assert namespace["_save_checkpoint_async"](trainer, 12, {}) == (str(tmp_path / "epoch2"), 12)
     trainer._standalone_checkpoint_epoch = None
     assert namespace["_save_checkpoint_async"](trainer, 12, {}) == (str(tmp_path / "draft_step_12"), 12)
+
+
+@pytest.mark.parametrize("alias", ["global_cosine", "clamped_global_cosine"])
+def test_cosine_resume_accepts_legacy_alias(alias):
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    def plan(kind):
+        return {
+            "recipe": _standalone_recipe({"lr_scheduler_type": kind, "step": 10}, None)
+        }
+
+    saved = {"optimizer_step": 3, "training_plan": plan(alias)}
+    _validate_resume_training_plan(saved, plan("cosine"))
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(saved, plan("linear"))
+
+
+@pytest.mark.parametrize("legacy_style", ["cosine", "global_cosine", "clamped_global_cosine"])
+def test_cosine_resume_accepts_legacy_warmup_style(legacy_style):
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    saved = {
+        "optimizer_step": 3,
+        "training_plan": {
+            "recipe": _standalone_recipe(
+                {"lr_scheduler_type": "constant", "warmup_style": legacy_style, "step": 10},
+                None,
+            )
+        },
+    }
+    current = {
+        "recipe": _standalone_recipe(
+            {"lr_scheduler_type": "cosine", "warmup_style": None, "step": 200},
+            None,
+        )
+    }
+    _validate_resume_training_plan(saved, current)
+
+
+@pytest.mark.parametrize("kind", ["constant", "linear"])
+def test_non_cosine_resume_keeps_recipe_checks(kind):
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    def plan(warmup):
+        return {
+            "recipe": _standalone_recipe(
+                {"lr_scheduler_type": kind, "lr_warmup_steps": warmup}, None
+            )
+        }
+
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(
+            {"optimizer_step": 3, "training_plan": plan(1)}, plan(2)
+        )
 
 
 def test_resume_eagle3_equivalent_ttt_length():

@@ -79,6 +79,11 @@ actor_rollout_ref:
         # Explicit feature/sequence/training-window limits still apply.
         preserve_prompt_hidden_states: true
         max_steps: 1000
+        # For cosine, null inherits the checkpoint plan or uses max_steps on a fresh run.
+        lr_decay_steps: null
+        lr_warmup_steps: null
+        min_lr_ratio: null
+        num_cycles: null
         # Opt-in standalone prepared-data mode; explicit max_steps is mutually exclusive.
         num_epochs: null
         max_packed_tokens: null

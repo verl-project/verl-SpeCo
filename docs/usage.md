@@ -831,6 +831,36 @@ SPECO_VLLM_ENDPOINTS='[http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1]' \
   bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
 ```
 
+For standalone drafter training, `training.max_steps` counts total optimizer
+steps, including steps completed before resume. On a fresh `cosine` run,
+`training.lr_decay_steps` defaults to that budget when it is positive. With `max_steps <= 0`, training
+continues until the data source is exhausted. Set a positive `lr_decay_steps`
+to choose the decay endpoint independently (default 100 steps when there is
+no finite budget or saved plan). The `cosine` scheduler holds `min_lr_ratio`
+from this endpoint onward. The legacy names `global_cosine` and
+`clamped_global_cosine` retain their 100-step default on fresh runs. Their
+checkpoints can resume with `cosine`. Linear and constant schedules retain
+their existing defaults and resume checks. A cosine checkpoint records the
+resolved decay endpoint, warmup steps, minimum LR ratio and cosine cycle count in
+`metadata.json` under `trainer_state.lr_schedule_plan`. Increasing `max_steps`
+preserves the saved LR curve. For DSpine, also keep the teacher schedule
+unchanged. When `training.dspine_schedule_steps` is unset, it defaults to
+`max_steps`. For example, to extend a run from 1000 to 2000 steps, set
+`training.dspine_schedule_steps=1000` on resume if the original run used
+that default. Otherwise the changed teacher schedule fails the resume check.
+
+To change the LR curve, explicitly set
+`lr_decay_steps`, `lr_warmup_steps`, `min_lr_ratio`, or `num_cycles` under
+`actor_rollout_ref.rollout.drafter.training`. A changed value can cause a
+jump at the first resumed optimizer update. With the Qwen3 and GLM DSpark
+examples, set `DRAFTER_PATH` to the checkpoint directory containing
+`metadata.json`. Leave `LR_DECAY_STEPS`, `LR_WARMUP_STEPS` and `MIN_LR_RATIO`
+unset to inherit the plan. Fresh cosine runs default to zero warmup steps. Set
+`LR_WARMUP_STEPS` explicitly to enable warmup.
+For legacy cosine LambdaLR checkpoints
+without a saved plan, explicitly supply all four values. Use the original
+`training.step` as the decay endpoint and `0.5` for the default cycle count.
+
 If the target service uses a custom `--served-model-name`, pass its name as
 `speco.standalone_tq_producer.vllm_model` when launching training:
 

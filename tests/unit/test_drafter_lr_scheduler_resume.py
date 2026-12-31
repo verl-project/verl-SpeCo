@@ -61,6 +61,7 @@ def _build_trainer(
     has_recipe=False,
     scheduler_enabled=True,
     resume_enabled=True,
+    trainer_state_extra=None,
 ):
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     trainer._standalone_training_plan = {"world_size": 1}
@@ -152,6 +153,7 @@ def _build_trainer(
         lambda path: {
             "optimizer_steps_total": resume_steps,
             "training_steps": resume_steps,
+            **(trainer_state_extra or {}),
         },
     )
     monkeypatch.setattr(
@@ -765,3 +767,47 @@ def test_non_dict_scheduler_state_is_skipped(monkeypatch):
     trainer = _build_trainer(monkeypatch, current, 60, None)
     assert trainer.lr_scheduler.last_epoch == 60
     assert trainer.lr_scheduler.decay_steps == current["lr_decay_steps"]
+
+
+@pytest.mark.parametrize("override", [None, 0])
+def test_dspine_refinement_uses_resumed_cosine_warmup(monkeypatch, override):
+    trainer = _build_trainer(
+        monkeypatch,
+        {
+            "speculative_algorithm": "DSPINE",
+            "_standalone_max_steps": 200,
+            "lr_scheduler_type": "cosine",
+            "lr_warmup_steps": override,
+        },
+        3,
+        {"last_epoch": 3, "decay_steps": 100, "warmup_steps": 10, "min_lr_ratio": 0.1},
+    )
+    assert (
+        trainer.model.warmup_steps
+        == trainer.lr_scheduler.warmup_steps
+        == (10 if override is None else override)
+    )
+
+
+def test_standalone_cosine_resume_handles_non_dict_state_and_rejects_bool_epoch(
+    monkeypatch,
+):
+    cfg = {
+        "_standalone_max_steps": 200,
+        "lr_scheduler_type": "cosine",
+        "lr_decay_steps": 100,
+        "lr_warmup_steps": 5,
+        "min_lr_ratio": 0.1,
+        "num_cycles": 0.5,
+    }
+    trainer = _build_trainer(monkeypatch, cfg, 10, "not-a-dict")
+    assert trainer.lr_scheduler.last_epoch == 10
+    assert trainer.lr_scheduler.decay_steps == 100
+    with pytest.raises(ValueError, match="lr_scheduler_last_epoch|last_epoch"):
+        _build_trainer(
+            monkeypatch,
+            cfg,
+            1,
+            {"last_epoch": 1, "decay_steps": 100, "warmup_steps": 5, "min_lr_ratio": 0.1},
+            trainer_state_extra={"lr_scheduler_last_epoch": True},
+        )
