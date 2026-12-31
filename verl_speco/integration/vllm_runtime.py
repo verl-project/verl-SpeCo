@@ -33,6 +33,10 @@ from verl_speco.integration.specopd_protocol import (
     TRACE_KEY as SPECOPD_TRACE_KEY,
 )
 from verl_speco.specopd_config import spec_opd_enabled
+from verl_speco.rollout_feedback_config import (
+    resolve_rollout_feedback_config,
+    validate_rollout_feedback_config,
+)
 import os
 import sys
 import threading
@@ -1431,6 +1435,36 @@ def _parse_env_drafter_config(raw: str | None) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+_ENV_VERIFY_TRACE_CAPTURE: tuple[Any, bool] = (None, False)
+_ENV_SPECOPD_CONFIG: tuple[Any, Any, Any] = (None, None, None)
+
+
+def _env_specopd_config(rollout_temperature):
+    """Resolve once per immutable env payload and rollout temperature."""
+    from verl_speco.specopd_config import SpecOPDConfig
+
+    global _ENV_SPECOPD_CONFIG
+    drafter = _load_env_drafter_config()
+    cached, temperature, config = _ENV_SPECOPD_CONFIG
+    if cached is not drafter or temperature != rollout_temperature:
+        config = SpecOPDConfig.from_drafter(
+            drafter, rollout_temperature=rollout_temperature
+        )
+        _ENV_SPECOPD_CONFIG = (drafter, rollout_temperature, config)
+    return config
+
+
+def _env_verify_trace_capture() -> bool:
+    # Called on every scheduler step; the parsed env config object is cached.
+    global _ENV_VERIFY_TRACE_CAPTURE
+    drafter = _load_env_drafter_config()
+    cached, capture = _ENV_VERIFY_TRACE_CAPTURE
+    if cached is not drafter:
+        capture = resolve_rollout_feedback_config(drafter.get("training", {})).capture
+        _ENV_VERIFY_TRACE_CAPTURE = (drafter, capture)
+    return capture
+
+
 def _vllm_drafter_env_payload(drafter_cfg: dict[str, Any]) -> dict[str, Any]:
     return dict(drafter_cfg)
 
@@ -1480,10 +1514,11 @@ def _ensure_vllm_server_drafter_env(
             candidate_scheduler = (candidate.get("training") or {}).get("scheduler")
             if candidate_scheduler:
                 resolved["training"]["scheduler"] = candidate_scheduler
-        if "drafter_opd" in embedded_training:
-            resolved = dict(resolved)
-            resolved["training"] = dict(resolved.get("training", {}))
-            resolved["training"]["drafter_opd"] = embedded_training["drafter_opd"]
+        for key in ("rollout_feedback", "drafter_opd", "specopd"):
+            if key in embedded_training:
+                resolved = dict(resolved)
+                resolved["training"] = dict(resolved.get("training", {}))
+                resolved["training"][key] = embedded_training[key]
         for control in (embedded_config, candidate, env_config):
             options = control.get("vllm") or {}
             if "acceptance_sidecar_enabled" not in options:
@@ -3405,11 +3440,7 @@ def patch_vllm_request_acceptance_stats() -> bool:
 
         def patched_update_from_output(self, scheduler_output, model_runner_output):
             opd_cfg = _load_env_drafter_config()
-            capture = (
-                opd_cfg.get("training", {})
-                .get("drafter_opd", {})
-                .get("capture_verify_trace", False)
-            )
+            capture = _env_verify_trace_capture()
             if capture:
                 from verl_speco.integration.verify_trace import snapshot_verify_step
 
@@ -4776,14 +4807,11 @@ async def _speco_generate_with_request_stats_unblocked(
     if isinstance(sampling_params, dict):
         clean_params = dict(sampling_params)
         specopd_revision = clean_params.pop("_specopd_drafter_revision", None)
-        from verl_speco.specopd_config import SpecOPDConfig
         from verl_speco.integration.specopd_window import make_window
         from verl_speco.integration.specopd_protocol import PLAN_KEY
 
-        drafter_cfg = _load_env_drafter_config()
-        specopd_config = SpecOPDConfig.from_drafter(
-            drafter_cfg,
-            rollout_temperature=_get_nested(self, ("config", "temperature"), 1.0),
+        specopd_config = _env_specopd_config(
+            _get_nested(self, ("config", "temperature"), 1.0)
         )
         specopd_collect = specopd_config.enable and not clean_params.get(
             "_verl_skip_drafter_collection", False
@@ -4849,7 +4877,7 @@ async def _speco_generate_with_request_stats_unblocked(
             )
             # Reuse the existing request-count budget, with an explicit empty
             # bundle for unselected requests so normal old-logprob still runs.
-            training_cfg = drafter_cfg.get("training", {})
+            training_cfg = _load_env_drafter_config().get("training", {})
             epoch = int(self.global_steps)
             if getattr(self, "_specopd_collection_epoch", None) != epoch:
                 self._specopd_collection_epoch = epoch
@@ -5074,12 +5102,7 @@ async def _speco_generate_with_request_stats_unblocked(
                 )
 
                 finalize_rollout_sample(output, capture_config.get("training") or {})
-            if (
-                _load_env_drafter_config()
-                .get("training", {})
-                .get("drafter_opd", {})
-                .get("capture_verify_trace", False)
-            ):
+            if _env_verify_trace_capture():
                 from verl_speco.integration.verify_trace import finish_serving_trace
 
                 prompt_ids = kwargs["prompt_ids"] if "prompt_ids" in kwargs else args[0]
@@ -5654,30 +5677,12 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
         return {}
     drafter_cfg = _drafter_config_from_config(config)
     enabled = bool(drafter_cfg.get("enable"))
-    opd_cfg = drafter_cfg.get("training", {}).get("drafter_opd", {})
-    if opd_cfg.get("enable", False):
-        if not enabled or not opd_cfg.get("capture_verify_trace", False):
-            raise ValueError(
-                "Draft-OPD requires drafter.enable and capture_verify_trace"
-            )
-        if _drafter_algorithm(drafter_cfg) not in {"DFLASH", "DSPARK"}:
-            raise ValueError("Draft-OPD supports DFLASH and DSPARK")
-        is_dflash = _drafter_algorithm(drafter_cfg) == "DFLASH"
-        block_key = "dflash_block_size" if is_dflash else "dspark_block_size"
-        block_size = int(drafter_cfg["training"].get(block_key, 16 if is_dflash else 7))
-        capacity = block_size - int(is_dflash)
-        verify_tokens = drafter_cfg.get("rollout", {}).get("spec_verify_tokens")
-        if verify_tokens != capacity:
-            raise ValueError(
-                "Draft-OPD requires rollout.spec_verify_tokens to match training draft capacity: "
-                f"spec_verify_tokens={verify_tokens}, {block_key}={block_size}, "
-                f"expected spec_verify_tokens={capacity}. "
-                "DFlash block_size includes the anchor; DSpark block_size counts draft positions."
-            )
-        if _get_nested(config, ("trainer", "device"), "cuda") not in {"cuda", "npu"}:
-            raise ValueError("Draft-OPD requires CUDA or Ascend NPU")
-        if drafter_cfg["training"].get("packing", {}).get("enable", False):
-            raise ValueError("Draft-OPD currently requires packing.enable=false")
+    validate_rollout_feedback_config(
+        {
+            "actor_rollout_ref": {"rollout": {"drafter": drafter_cfg}},
+            "trainer": {"device": _get_nested(config, ("trainer", "device"), "cuda")},
+        }
+    )
     if not enabled:
         clear_drafter_config_env()
         # V1 creates standalone rollout replicas even without speculative

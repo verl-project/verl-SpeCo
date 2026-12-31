@@ -430,17 +430,22 @@ async def _speco_worker_run_agent_loop(
 def _speco_merge_agent_loop_traces(worker, output):
     from verl_speco.integration.verify_trace import merge_turn_traces_for_outputs
 
-    from verl_speco.integration.oldlogprob_layer_ids import _get_nested
-
-    opd = (
-        _get_nested(
-            getattr(worker, "config", {}),
-            ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"),
-            {},
-        )
-        or {}
+    from verl_speco.rollout_feedback_config import (
+        resolve_rollout_feedback_config,
+        rollout_feedback_training_config,
     )
-    merge_turn_traces_for_outputs(output, opd_enabled=bool(opd.get("enable", False)))
+
+    # Worker configuration is fixed during serving. Replacing the config (or its
+    # training block) invalidates this snapshot; runtime updates must replace it.
+    config = getattr(worker, "config", None)
+    training = rollout_feedback_training_config(config)
+    cached = getattr(worker, "_speco_trace_feedback_cache", None)
+    if cached is None or cached[0] is not config or cached[1] is not training:
+        feedback = resolve_rollout_feedback_config(training)
+        worker._speco_trace_feedback_cache = (config, training, feedback)
+    else:
+        feedback = cached[2]
+    merge_turn_traces_for_outputs(output, opd_enabled=feedback.needs_trace)
 
 
 async def _speco_worker_agent_loop_postprocess(self, output, validate, **kwargs):
@@ -667,7 +672,10 @@ def _configure_speco_agent_loop_manager_instance(manager: Any, worker_cls: Any) 
     if not is_sglang and (
         name != "vllm"
         or not (
-            capture_enabled or has_native_worker or (training or {}).get("drafter_opd")
+            capture_enabled
+            or has_native_worker
+            or (training or {}).get("rollout_feedback")
+            or (training or {}).get("drafter_opd")
         )
     ):
         return

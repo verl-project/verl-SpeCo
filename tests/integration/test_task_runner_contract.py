@@ -13,6 +13,34 @@ import os
 import pytest
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize("planner", ["random", "trace"])
+def test_task_runner_rejects_reserved_rar_before_backend_setup(backend, planner):
+    pytest.importorskip("ray")
+    pytest.importorskip("verl")
+    from omegaconf import OmegaConf
+
+    from verl_speco.integration.task_runner import SpecoTaskRunner
+
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "name": backend,
+                    "drafter": {
+                        "training": {
+                            "rollout_feedback": {"mode": "rar", "anchor_planner": planner}
+                        }
+                    },
+                }
+            }
+        }
+    )
+    # No runner initialization or backend resources should be necessary.
+    with pytest.raises(ValueError, match="not implemented"):
+        SpecoTaskRunner.run(None, config)
+
+
 def test_worker_drafter_payload_keeps_generated_acceptance_sidecar(monkeypatch):
     pytest.importorskip("ray")
     pytest.importorskip("verl")
@@ -71,7 +99,9 @@ def test_legacy_worker_and_vllm_runtime_use_the_same_acceptance_sidecar(
                         "speculative_algorithm": "EAGLE3",
                         "model_path": "/models/drafter",
                         "rollout": {"spec_steps": 3},
-                        "vllm": {"acceptance_sidecar_enabled": sidecar_mode != "disabled"},
+                        "vllm": {
+                            "acceptance_sidecar_enabled": sidecar_mode != "disabled"
+                        },
                     },
                     "engine_kwargs": {"vllm": {"additional_config": {key: explicit}}},
                 }
@@ -80,14 +110,18 @@ def test_legacy_worker_and_vllm_runtime_use_the_same_acceptance_sidecar(
     )
     OmegaConf.set_struct(config, True)
     monkeypatch.setenv(SPECO_DRAFTER_CONFIG_ENV, json.dumps({"enable": True}))
-    monkeypatch.setattr(vllm_runtime, "install_upstream_vllm_runtime_bridge", lambda: True)
+    monkeypatch.setattr(
+        vllm_runtime, "install_upstream_vllm_runtime_bridge", lambda: True
+    )
 
     payload = json.loads(_serialize_drafter_config(config))
     vllm_runtime.configure_vllm_runtime_from_config(config)
     persisted = json.loads(os.environ[SPECO_DRAFTER_CONFIG_ENV])
 
     sidecar_dir = payload[key]
-    assert sidecar_dir == persisted[key] == config.actor_rollout_ref.rollout.drafter[key]
+    assert (
+        sidecar_dir == persisted[key] == config.actor_rollout_ref.rollout.drafter[key]
+    )
     if sidecar_mode == "generated":
         assert sidecar_dir.startswith(str(tmp_path / ".spec_decode_stats"))
         assert "/run-" in sidecar_dir.replace("\\", "/")

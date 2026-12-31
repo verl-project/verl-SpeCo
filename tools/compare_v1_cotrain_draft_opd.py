@@ -8,6 +8,7 @@ fresh process from the same model/drafter checkpoints. No GPU is auto-selected.
 """
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 from statistics import mean
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,23 +107,23 @@ def commands(args):
             ]
         if arm == "draft_opd":
             overrides += [
-                TRAINING + "drafter_opd.enable=true",
-                TRAINING + "drafter_opd.capture_verify_trace=true",
-                TRAINING + "drafter_opd.anchor_planner=mixed",
-                TRAINING + "drafter_opd.random_anchor_ratio=0.25",
-                TRAINING + "drafter_opd.loss=e2e_tv",
+                TRAINING + "rollout_feedback.mode=opd",
+                TRAINING + "rollout_feedback.capture=true",
+                TRAINING + "rollout_feedback.anchor_planner=mixed",
+                TRAINING + "rollout_feedback.random_anchor_ratio=0.25",
+                TRAINING + "rollout_feedback.opd.loss=e2e_tv",
             ]
             if mode != "sync":
                 overrides += [
                     TRAINING
-                    + f"drafter_opd.max_policy_staleness={args.max_policy_staleness}",
+                    + f"rollout_feedback.max_policy_staleness={args.max_policy_staleness}",
                     TRAINING
-                    + f"drafter_opd.max_drafter_staleness={args.max_drafter_staleness}",
+                    + f"rollout_feedback.max_drafter_staleness={args.max_drafter_staleness}",
                 ]
         else:
             overrides += [
-                TRAINING + "drafter_opd.enable=false",
-                TRAINING + "drafter_opd.capture_verify_trace=false",
+                TRAINING + "rollout_feedback.mode=off",
+                TRAINING + "rollout_feedback.capture=false",
             ]
         overrides += [
             f"trainer.experiment_name=v1_{mode}_{args.backend}_{arm}",
@@ -143,7 +145,12 @@ def configuration_summary(config, backend):
     actor = config["actor_rollout_ref"]
     rollout = actor["rollout"]
     training = rollout["drafter"]["training"]
-    opd = training.get("drafter_opd") or {}
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+    feedback = resolve_rollout_feedback_config(training)
+    opd = feedback.mode == "opd"
     return {
         "model": actor["model"]["path"],
         "drafter": rollout["drafter"]["model_path"],
@@ -154,14 +161,10 @@ def configuration_summary(config, backend):
             for key, value in training.items()
             if key.startswith(backend + "_") and key.endswith("_loss_alpha")
         },
-        "drafter_opd": opd,
+        "rollout_feedback": dataclasses.asdict(feedback),
         "anchors": {
-            "planner": opd.get("anchor_planner", "mixed")
-            if opd.get("enable")
-            else "random",
-            "random_ratio": opd.get("random_anchor_ratio", 0.25)
-            if opd.get("enable")
-            else 1.0,
+            "planner": feedback.anchor_planner if opd else "random",
+            "random_ratio": feedback.random_anchor_ratio if opd else 1.0,
             "count": training.get(f"{backend}_num_anchors"),
         },
         "resources": {

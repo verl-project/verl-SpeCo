@@ -49,6 +49,7 @@ from verl_speco.ops.dspark_fused_loss import (
     fused_total_variation,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         ce_target_source: str = _CE_TARGET_SOURCE_LABELS,
         confidence_target_mode: str = "greedy",
         vat_config: dict | None = None,
-        drafter_opd_config: dict | None = None,
+        rollout_feedback_config=None,
         debug_log: bool = False,
         debug_log_first_n: int = 2,
         debug_log_interval: int = 100,
@@ -131,7 +132,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             dpace_alpha=dpace_alpha,
             vat_config=vat_config,
             vat_layout="dspark",
-            drafter_opd_config=drafter_opd_config,
+            rollout_feedback_config=rollout_feedback_config,
             lk_temperature=lk_temperature,
             lk_loss_type=lk_loss_type,
             lk_hybrid_eta=lk_hybrid_eta,
@@ -2261,7 +2262,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("dspark_per_position_loss_weight", "fixed_exp_decay")
             ),
             vat_config=training_cfg.get("vat", {}),
-            drafter_opd_config=training_cfg.get("drafter_opd", {}),
+            rollout_feedback_config=resolve_rollout_feedback_config(training_cfg),
             dpace_alpha=float(training_cfg.get("dspark_dpace_alpha", 0.5)),
             ce_loss_alpha=float(
                 training_cfg.get(
@@ -2365,8 +2366,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             self.config.rollout.drafter.training
         )
 
-        opd_cfg = self.config.rollout.drafter.training.get("drafter_opd", {})
-        if opd_cfg.get("enable", False):
+        feedback = resolve_rollout_feedback_config(self.config.rollout.drafter.training)
+        if feedback.needs_trace:
             res["opd_trace"] = []
         for item in items:
             layout = item.get("hidden_states_layout")
@@ -2466,7 +2467,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 else:
                     start, end = max(0, ids.size(0) - max_window), ids.size(0)
 
-            if opd_cfg.get("enable", False):
+            if feedback.needs_trace:
                 from verl_speco.backends.drafter_opd import preprocess_trace
 
                 res["opd_trace"].append(
@@ -2482,6 +2483,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                         ),
                         device=device,
                         aligned_next_tokens=next_token_ids is not None,
+                        allow_missing=feedback.trace_optional,
                     )
                 )
             # ``ids`` / ``item_loss_mask`` carry the (optional) trailing label

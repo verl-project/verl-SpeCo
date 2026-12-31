@@ -45,6 +45,83 @@ def make_model(attention="eager", *, vocab_size=48):
     return Qwen3ForCausalLM(config)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA readouts")
+@pytest.mark.parametrize("return_target_logz", [False, True])
+@pytest.mark.parametrize("return_target_logits", [False, True])
+def test_joint_readouts_follow_output_device_with_cpu_offloaded_parameters(
+    return_target_logz, return_target_logits,
+):
+    class OffloadedModel(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.register_parameter("offloaded", torch.nn.Parameter(torch.zeros(1)))
+            self.model = model
+            self.config = model.config
+
+        def forward(self, **kwargs):
+            return self.model(**{
+                key: value.cuda() if torch.is_tensor(value) else value
+                for key, value in kwargs.items()
+            })
+
+    model = make_model().cuda().eval()
+    options = dict(
+        hidden_state_indices=(1,), calculate_entropy=True,
+        return_target_logz=return_target_logz, return_target_logits=return_target_logits,
+    )
+    expected, _ = score_joint_batch(model, requests(), **options)
+    actual, _ = score_joint_batch(
+        OffloadedModel(model).eval(), requests(), **options
+    )
+    assert_joint_readouts_close(actual, expected)
+
+
+def assert_joint_readouts_close(actual, expected):
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result.response_log_probs, reference.response_log_probs)
+        for branch, expected_branch in zip(result.branches, reference.branches, strict=True):
+            torch.testing.assert_close(branch.target_logz, expected_branch.target_logz)
+            torch.testing.assert_close(branch.target_logits, expected_branch.target_logits)
+            torch.testing.assert_close(branch.target_hidden, expected_branch.target_hidden)
+
+
+@pytest.mark.parametrize("return_target_logz", [False, True])
+@pytest.mark.parametrize("return_target_logits", [False, True])
+def test_joint_readouts_use_output_device_with_meta_parameter_on_cpu(
+    monkeypatch, return_target_logz, return_target_logits,
+):
+    import verl_speco.joint_scoring as scoring
+
+    class OffloadedModel(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.register_parameter("offloaded", torch.nn.Parameter(torch.empty(1, device="meta")))
+            self.model = model
+            self.config = model.config
+
+        def forward(self, **kwargs):
+            return self.model(**kwargs)
+
+    model = make_model().eval()
+    options = dict(
+        hidden_state_indices=(1,), calculate_entropy=True,
+        return_target_logz=return_target_logz, return_target_logits=return_target_logits,
+    )
+    expected, _ = score_joint_batch(model, requests(), **options)
+    pack = scoring.pack_joint_batch
+
+    def pack_on_cpu(*args, **kwargs):
+        # Emulate a forward whose outputs differ from the offloaded parameter
+        # device without requiring an accelerator. Old readout indices on meta
+        # cannot index these real CPU outputs, so this catches the regression.
+        assert kwargs["device"].type == "meta"
+        return pack(*args, **{**kwargs, "device": "cpu"})
+
+    monkeypatch.setattr(scoring, "pack_joint_batch", pack_on_cpu)
+    actual, _ = score_joint_batch(OffloadedModel(model).eval(), requests(), **options)
+    assert_joint_readouts_close(actual, expected)
+
+
 def requests():
     return (
         JointScoringRequest(
