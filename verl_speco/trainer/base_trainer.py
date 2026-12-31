@@ -9281,10 +9281,9 @@ class DrafterBaseTrainer:
                 split_global_loss_term_statistics,
             )
 
-            if (
-                not torch.is_tensor(reduced_extra)
-                or reduced_extra.numel() < term_statistics_count
-            ):
+            if not isinstance(reduced_extra, torch.Tensor):
+                raise RuntimeError("loss-term statistics were not reduced")
+            if reduced_extra.numel() < term_statistics_count:
                 raise RuntimeError("loss-term statistics were not reduced")
             reduced_term_statistics = reduced_extra[:term_statistics_count]
             if check_grad_graph:
