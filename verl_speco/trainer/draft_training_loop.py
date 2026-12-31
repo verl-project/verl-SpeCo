@@ -5778,16 +5778,6 @@ async def _reference_training_parts_across_ranks(
     dflash2 = (
         getattr(getattr(trainer, "backend", None), "model_type", None) == "dflash2"
     )
-    l1_aux = (
-        not dflash2
-        and part_model is not None
-        and getattr(part_model, "l1_loss_alpha", 0) > 0
-    )
-    lk_aux = (
-        not dflash2
-        and part_model is not None
-        and getattr(part_model, "lk_loss_alpha", 0) > 0
-    )
     counts = torch.tensor(
         [
             count if valid else 0,
@@ -5800,10 +5790,6 @@ async def _reference_training_parts_across_ranks(
             -int(dpace),
             int(dflash2),
             -int(dflash2),
-            int(l1_aux),
-            -int(l1_aux),
-            int(lk_aux),
-            -int(lk_aux),
         ],
         dtype=torch.int32,
         device=device,
@@ -5814,12 +5800,10 @@ async def _reference_training_parts_across_ranks(
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.zero_grad(set_to_none=True)
         raise RuntimeError("Reference part count or device budget differs across ranks")
-    if any(int(counts[i]) != -int(counts[i + 1]) for i in range(2, len(counts), 2)):
+    if any(int(counts[i]) != -int(counts[i + 1]) for i in (2, 4, 6, 8)):
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.zero_grad(set_to_none=True)
-        raise RuntimeError(
-            "Reference loss recipe or loss statistics prepass differs across ranks"
-        )
+        raise RuntimeError("Reference loss statistics prepass differs across ranks")
     lk_weight = confidence_scale = l1_scale = lk_scale = ce_scale = None
     selector_scale = None
     fingerprints = None
@@ -5828,10 +5812,7 @@ async def _reference_training_parts_across_ranks(
         work_counts.update(
             window_train_input_positions=0, window_statistics_input_positions=0
         )
-    needs_prepass = (
-        adaptive or confidence or dpace or dflash2 or l1_aux or lk_aux
-    )
-    if needs_prepass and _loss_statistics is None:
+    if (adaptive or confidence or dpace or dflash2) and _loss_statistics is None:
         statistics = {
             "values": torch.zeros(
                 3 if dflash2 else 7, dtype=torch.float32, device=device
@@ -5849,11 +5830,7 @@ async def _reference_training_parts_across_ranks(
             _input_fingerprints=_input_fingerprints,
         )
         assert part_model is not None
-        local_values = statistics["values"].detach().clone()
         values, fingerprints = statistics["values"], statistics["fingerprints"]
-        reducer = getattr(trainer, "_reduce_loss_statistics", None)
-        if reducer is not None:
-            values, _ = reducer(values.detach().clone())
         if dflash2:
             # Match the unsplit rank-local objective before the trainer reduces
             # token-weighted sums across ranks. Selector coverage provides its
@@ -5861,21 +5838,18 @@ async def _reference_training_parts_across_ranks(
             ce_scale = values[0] / values[1].clamp_min(1e-6)
             selector_scale = values[0] / values[2].clamp_min(1e-6)
         if adaptive:
-            # Keep the distributed adaptive weight behavior: each rank's
-            # acceptance statistics feed its own LK mixture weight.
             lk_weight = torch.exp(
-                -part_model.lk_hybrid_eta
-                * (local_values[0] / local_values[1].clamp_min(1.0))
+                -part_model.lk_hybrid_eta * (values[0] / values[1].clamp_min(1.0))
             ).detach()
         if confidence:
             confidence_scale = (values[2] / values[3].clamp_min(1e-6)).detach()
         if dpace:
             ce_scale = (values[2] / values[2].clamp_min(1e-6)).detach()
-        if l1_aux:
+        if dpace and part_model.l1_loss_alpha > 0:
             l1_scale = (values[2] / values[4].clamp_min(1e-6)).detach()
-        if lk_aux:
+        if dpace and part_model.lk_loss_alpha > 0:
             lk_scale = (values[2] / values[5].clamp_min(1e-6)).detach()
-        del statistics, values, local_values
+        del statistics, values
     try:
         for index, item in enumerate(parts):
             error, staged = None, None
