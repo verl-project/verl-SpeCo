@@ -27,7 +27,11 @@ from verl_speco.backends.dspark_trainer_backend import (
     DSparkTrainingModel,
 )
 from verl.utils.device import get_device_name, get_torch_device
-
+from verl_speco.checkpoint_metadata import (
+    DSPARK_RUNTIME_ALIAS_KEYS,
+    checkpoint_provides_runtime_field,
+    validate_loss_recipe_value,
+)
 from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 from verl_speco.models.dsv4_dspark.weights import (
     check_embedding_alias_conflict,
@@ -468,13 +472,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     ):
         training_cfg = self.config.rollout.drafter.training
         source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
-        checkpoint_provides_mask = any(
-            source_cfg.get(key) is not None
-            for key in (
-                "mask_token_id",
-                "dspark_noise_token_id",
-                "dsv4_dspark_mask_token_id",
-            )
+        checkpoint_provides_mask = checkpoint_provides_runtime_field(
+            source_cfg,
+            "dsv4_dspark_config",
+            "mask_token_id",
+            DSPARK_RUNTIME_ALIAS_KEYS,
         )
         mask_token_id_cfg = training_cfg.get("dsv4_dspark_mask_token_id", None)
         if mask_token_id_cfg is not None and not checkpoint_provides_mask:
@@ -751,16 +753,39 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             markov_head_type=str(
                 training_cfg.get("dsv4_dspark_markov_head_type", "vanilla")
             ),
-            confidence_head_alpha=float(
-                training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0)
+            confidence_head_alpha=max(
+                float(
+                    training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0) or 0.0
+                ),
+                float(
+                    training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
+                ),
+            ),
+            enable_confidence_head=bool(
+                float(training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0) or 0.0)
+                > 0.0
+                or float(
+                    training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
+                )
+                > 0.0
             ),
             confidence_head_with_markov=bool(
                 training_cfg.get("dsv4_dspark_confidence_head_with_markov", True)
             ),
-            ce_loss_alpha=float(training_cfg.get("dsv4_dspark_ce_loss_alpha", 0.1)),
-            l1_loss_alpha=float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0)),
-            loss_decay_gamma=float(
-                training_cfg.get("dsv4_dspark_loss_decay_gamma", 7.0)
+            confidence_detach_backbone=bool(
+                training_cfg.get("dsv4_dspark_confidence_detach_backbone", False)
+            ),
+            ce_loss_alpha=validate_loss_recipe_value(
+                "ce_loss_alpha",
+                training_cfg.get("dsv4_dspark_ce_loss_alpha", 0.1),
+            ),
+            l1_loss_alpha=validate_loss_recipe_value(
+                "l1_loss_alpha",
+                training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0),
+            ),
+            loss_decay_gamma=validate_loss_recipe_value(
+                "loss_decay_gamma",
+                training_cfg.get("dsv4_dspark_loss_decay_gamma", 7.0),
             ),
             dsv4_num_heads=int(training_cfg.get("dsv4_dspark_backbone_num_heads", 64)),
             dsv4_head_dim=int(training_cfg.get("dsv4_dspark_backbone_head_dim", 512)),
@@ -823,13 +848,38 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     def _confidence_head_policy(self, drafter_config, training_cfg):
         """Return (checkpoint declares head, training requests head)."""
         source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
-        enable_value = source_cfg.get("enable_confidence_head")
-        if enable_value is not None:
+        sources = (
+            source_cfg,
+            source_cfg.get("dsv4_dspark_config"),
+            source_cfg.get("dflash_config"),
+        )
+        enable_value = next(
+            (
+                section.get("enable_confidence_head")
+                for section in sources
+                if isinstance(section, dict)
+                and section.get("enable_confidence_head") is not None
+            ),
+            None,
+        )
+        alpha_value = next(
+            (
+                section.get("confidence_head_alpha")
+                for section in sources
+                if isinstance(section, dict)
+                and section.get("confidence_head_alpha") is not None
+            ),
+            0.0,
+        )
+        if (
+            source_cfg.get("enable_confidence_head") is None
+            and float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
+        ):
+            checkpoint_declares_head = True
+        elif enable_value is not None:
             checkpoint_declares_head = bool(enable_value)
         else:
-            checkpoint_declares_head = (
-                float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
-            )
+            checkpoint_declares_head = float(alpha_value or 0.0) > 0
         training_view = _DSV4TrainingCfgView(training_cfg)
         training_requests_head = (
             float(training_view.get("dspark_confidence_head_alpha", 0.0) or 0.0) > 0
@@ -925,6 +975,59 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
+
+        resolved_loss_recipe = {
+            "ce_loss_alpha": validate_loss_recipe_value(
+                "ce_loss_alpha",
+                training_cfg.get(
+                    "dsv4_dspark_ce_loss_alpha",
+                    getattr(drafter_config, "ce_loss_alpha", 0.1),
+                ),
+            ),
+            "l1_loss_alpha": validate_loss_recipe_value(
+                "l1_loss_alpha",
+                validate_loss_recipe_value(
+                    "l1_loss_alpha",
+                    training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0),
+                )
+                # The DSpark distribution term is the L1 distance between draft
+                # and target probabilities, which is 2 * total variation. The
+                # DSV4 release names the coefficient in TV units, so fold it in
+                # as 0.5 * tv_loss_alpha so ``l1 * alpha`` reproduces the TV loss.
+                + 0.5
+                * validate_loss_recipe_value(
+                    "dsv4_dspark_tv_loss_alpha",
+                    training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0),
+                ),
+            ),
+            "loss_decay_gamma": validate_loss_recipe_value(
+                "loss_decay_gamma",
+                training_cfg.get(
+                    "dsv4_dspark_loss_decay_gamma",
+                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+                ),
+            ),
+        }
+        resolved_block_size = int(
+            training_cfg.get(
+                "dsv4_dspark_block_size",
+                getattr(drafter_config, "block_size", 6),
+            )
+        )
+        resolved_num_anchors = int(
+            training_cfg.get(
+                "dsv4_dspark_num_anchors",
+                getattr(drafter_config, "num_anchors", 512),
+            )
+        )
+        # ``save_pretrained`` serializes the draft config. Keep the live recipe
+        # and training-only runtime knobs there before constructing the draft
+        # model so exports that do not run standalone finalization still see the
+        # values the run actually used.
+        for key, value in resolved_loss_recipe.items():
+            setattr(drafter_config, key, value)
+        drafter_config.block_size = resolved_block_size
+        drafter_config.num_anchors = resolved_num_anchors
 
         used_released_weights = False
         if (
@@ -1054,7 +1157,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     vocab_size, hidden_size, dtype=torch.bfloat16
                 )
                 self.target_lm_head = TargetHead(lm_head_weight)
-
         tv_loss_alpha = float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0) or 0.0)
         if tv_loss_alpha > 0:
             # Make the folding visible: the training-model l1 loss weight below
@@ -1068,47 +1170,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             )
         return DSparkTrainingModel(
             draft_model=draft_model,
-            block_size=int(
-                training_cfg.get(
-                    "dsv4_dspark_block_size",
-                    getattr(drafter_config, "block_size", 6),
-                )
-            ),
-            num_anchors=int(
-                training_cfg.get(
-                    "dsv4_dspark_num_anchors",
-                    getattr(drafter_config, "num_anchors", 512),
-                )
-            ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "dsv4_dspark_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
-            ),
+            block_size=resolved_block_size,
+            num_anchors=resolved_num_anchors,
+            loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
             loss_mode=str(training_cfg.get("dsv4_dspark_loss_mode", "full_vocab")),
             sampled_ce_negatives=int(
                 training_cfg.get("dsv4_dspark_sampled_ce_negatives", 0)
             ),
-            ce_loss_alpha=float(
-                training_cfg.get(
-                    "dsv4_dspark_ce_loss_alpha",
-                    getattr(drafter_config, "ce_loss_alpha", 0.1),
-                )
-            ),
-            l1_loss_alpha=(
-                float(
-                    training_cfg.get(
-                        "dsv4_dspark_l1_loss_alpha",
-                        0.0,
-                    )
-                )
-                # The DSpark distribution term is the L1 distance between draft
-                # and target probabilities, which is 2 * total variation. The
-                # DSV4 release names the coefficient in TV units, so fold it in
-                # as 0.5 * tv_loss_alpha so ``l1 * alpha`` reproduces the TV loss.
-                + 0.5 * float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0))
-            ),
+            ce_loss_alpha=resolved_loss_recipe["ce_loss_alpha"],
+            l1_loss_alpha=resolved_loss_recipe["l1_loss_alpha"],
             confidence_head_alpha=float(
                 training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
             ),

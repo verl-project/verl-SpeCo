@@ -723,16 +723,14 @@ def _eagle_empty_rank_worker(rank, port, strategy, ttt_length, results):
 @pytest.mark.parametrize("ttt_length", [1, 2])
 def test_eagle3_empty_supervision_rank_matches_reference(strategy, ttt_length):
     import multiprocessing
-    import socket
+    from tests import free_local_port
 
     torch = pytest.importorskip("torch")
     if not torch.distributed.is_gloo_available():
         pytest.skip("Gloo is unavailable")
     context = multiprocessing.get_context("spawn")
     results = context.Queue()
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = free_local_port()
     processes = [context.Process(target=_eagle_empty_rank_worker,
                                  args=(rank, port, strategy, ttt_length, results)) for rank in range(2)]
     for process in processes:

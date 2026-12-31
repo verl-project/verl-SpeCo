@@ -287,10 +287,9 @@ def _run_gloo_resume_case(tmp_path: Path, mode: str) -> dict[str, str]:
 
     script = tmp_path / "gloo_resume_driver.py"
     script.write_text(textwrap.dedent(_GLOO_RESUME_DRIVER).lstrip(), encoding="utf-8")
-    import socket
-    with socket.socket() as rendezvous:
-        rendezvous.bind(("127.0.0.1", 0))
-        init_file = f"tcp://127.0.0.1:{rendezvous.getsockname()[1]}"
+    from tests import free_local_port
+
+    init_file = f"tcp://127.0.0.1:{free_local_port()}"
     result_dir = tmp_path / "results"
     result_dir.mkdir()
     repo_root = Path(__file__).resolve().parents[2]

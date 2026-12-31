@@ -57,9 +57,13 @@ def _normalize_checkpoint_layer_ids(
 ) -> ResolvedCheckpointLayerIds:
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"checkpoint {field} must be a list of integers")
+    if output_indexed and any(
+        isinstance(item, bool) or not isinstance(item, (int, str)) for item in value
+    ):
+        raise ValueError(f"checkpoint {field} must contain only integers")
     try:
         raw_ids = tuple(int(layer_id) for layer_id in value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"checkpoint {field} must contain only integers") from exc
     if not raw_ids:
         raise ValueError(f"checkpoint {field} must not be empty")
@@ -113,7 +117,25 @@ def resolve_checkpoint_layer_ids(
         child = config.get(child_key)
         if isinstance(child, Mapping):
             candidates.append((f"{child_key}.", child))
+    # The DSV4-specific alias is a fallback for absent canonical fields.
+    # It takes precedence over a stale DFlash copy, including during resume.
+    dsv4_alias = config.get("dsv4_dspark_target_layer_ids")
+    use_dsv4_alias = dsv4_alias is not None and not any(
+        candidate.get(key) is not None
+        for prefix, candidate in candidates
+        if prefix != "dflash_config."
+        for key in _CHECKPOINT_DECODER_LAYER_KEYS
+    )
     resolved_entries: list[ResolvedCheckpointLayerIds] = []
+    if use_dsv4_alias:
+        resolved_entries.append(
+            _normalize_checkpoint_layer_ids(
+                dsv4_alias,
+                field="dsv4_dspark_target_layer_ids",
+                output_indexed=False,
+                num_hidden_layers=num_hidden_layers,
+            )
+        )
     for prefix, candidate in candidates:
         for key in _CHECKPOINT_OUTPUT_LAYER_KEYS:
             value = candidate.get(key)
@@ -127,6 +149,12 @@ def resolve_checkpoint_layer_ids(
                     )
                 )
         for key in _CHECKPOINT_DECODER_LAYER_KEYS:
+            if (
+                use_dsv4_alias
+                and prefix == "dflash_config."
+                and key == "target_layer_ids"
+            ):
+                continue
             value = candidate.get(key)
             if value is not None:
                 resolved_entries.append(

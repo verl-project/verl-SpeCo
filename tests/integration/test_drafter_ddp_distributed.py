@@ -38,9 +38,9 @@ WORLD_SIZE = 4
 
 
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    from tests import free_local_port
+
+    return free_local_port()
 
 
 def _run(rank: int, world_size: int, port: int, checkpoint_dir: str) -> None:
