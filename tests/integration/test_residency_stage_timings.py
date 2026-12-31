@@ -428,3 +428,17 @@ def test_specopd_npu_parking_reclaims_once_after_offload_and_sync():
     assert events.count("empty_cache") == 1
     assert events.index("offload_model") < events.index("offload_optimizer")
     assert events.index("head_cpu") < events.index("synchronize") < events.index("empty_cache")
+
+
+@pytest.mark.parametrize(
+    "device,offload,retained",
+    [("cuda", False, True), ("cuda", True, False), ("npu", False, False)],
+)
+def test_residency_only_skips_cuda_model_offload(device, offload, retained):
+    events = []
+    trainer = _trainer(events, device=device)
+    trainer._gpu_keep_drafter_resident = True
+    trainer.is_offload_param = offload
+    asyncio.run(trainer.cleanup_training(clear_data=True))
+    assert ("offload_model" not in events) == retained
+    assert {"offload_optimizer", "head_cpu", "clear_samples", "empty_cache"} <= set(events)
