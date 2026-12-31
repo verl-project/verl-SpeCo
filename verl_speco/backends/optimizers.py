@@ -394,7 +394,7 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
             from .flex_muon import FlexMuon
 
             optimizer_cls = FlexMuon
-            options["config"] = drafter_train_config.get("flex_muon") or {}
+            options["config"] = drafter_train_config.get("flex_muon", {})
             muon_params, adamw_params = FlexMuon.partition(
                 muon_params, adamw_params, options["config"]
             )

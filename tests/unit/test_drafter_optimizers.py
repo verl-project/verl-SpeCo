@@ -405,6 +405,93 @@ def test_flex_muon_static_matches_manual_partition():
     assert "momentum_buffer" in flex.state[model.q_proj.weight]
 
 
+@pytest.mark.parametrize("options, field", [
+    (False, "mapping"),
+    (True, "mapping"),
+    (None, "mapping"),
+    ({"dynamic_ns": "false"}, "dynamic_ns"),
+    ({"dynamic_ns": True, "ratio_thresholds": None}, "ratio_thresholds"),
+    ({"dynamic_ns": True, "ratio_thresholds": 1.5}, "ratio_thresholds"),
+    ({"dynamic_ns": True, "ns_steps": None}, "ns_steps"),
+    ({"dynamic_ns": True, "ns_steps": "543"}, "ns_steps"),
+])
+def test_flex_muon_config_errors(options, field):
+    cfg = _flex_config()
+    cfg.flex_muon = options
+    model = _DraftModel() if field == "dynamic_ns" else _flex_model()
+    with pytest.raises(ValueError, match=field):
+        build_drafter_optimizer(model, cfg)
+
+
+def test_flex_muon_skips_empty_updates_and_uses_warmup_prefix(monkeypatch):
+    from verl_speco.backends.flex_muon import _GramTrace
+
+    model = _flex_model()
+    cfg = _flex_config(dynamic_ns=True, check_interval=1, warmup_samples=1)
+    opt = build_drafter_optimizer(model, cfg)
+    group = next(g for g in opt.param_groups if g["use_muon"])
+    group["gram_step"] = 5
+    group["relative_gram_budgets"] = {"(4, 8)": 4}
+    group["gram_reference_samples"] = {"(4, 8)": [0.2, 0.8, 0.8]}
+    model.fc.weight.grad = torch.ones_like(model.fc.weight)
+    opt.step()
+    assert group["gram_step"] == 5
+    assert group["relative_gram_budgets"] == {"(4, 8)": 4}
+    assert not opt.get_flex_muon_metrics()
+
+    model.q_proj.weight.grad = torch.ones_like(model.q_proj.weight)
+    monkeypatch.setattr(_GramTrace, "means", lambda self, buckets: {(4, 8): 0.8})
+    opt.step()
+    assert group["gram_step"] == 6
+    assert group["relative_gram_budgets"] == {"(4, 8)": 3}
+
+
+@pytest.mark.parametrize("shape", [(), (4,), (2, 2, 2)])
+def test_flex_muon_ignores_non_matrix_division(shape):
+    from verl_speco.backends.flex_muon import _GramTrace
+
+    with _GramTrace() as trace:
+        torch.ones(shape).div_(2)
+        torch.mm(torch.eye(2), torch.eye(2))
+    assert not trace.samples
+
+
+def test_flex_muon_syncs_schedule_on_sampling_steps(monkeypatch):
+    from verl_speco.backends.flex_muon import _GramTrace, dist
+
+    cfg = _flex_config(dynamic_ns=True, check_interval=2, warmup_samples=1)
+    models = [_flex_model(), _flex_model()]
+    opts = [build_drafter_optimizer(model, cfg) for model in models]
+    for model in models:
+        for param in model.parameters():
+            param.grad = torch.ones_like(param)
+
+    # Rank 1 has a different baseline and then misses a sample.
+    samples = iter([{(4, 8): 0.2}, {(4, 8): 0.4}, {(4, 8): 0.8}, {}])
+    monkeypatch.setattr(_GramTrace, "means", lambda self, buckets: next(samples))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    broadcasts = []
+
+    def broadcast(objects, src):
+        assert src == 0
+        if rank == src:
+            broadcasts.append(copy.deepcopy(objects))
+        else:
+            objects[:] = copy.deepcopy(broadcasts[-1])
+
+    monkeypatch.setattr(dist, "broadcast_object_list", broadcast)
+    for step in range(1, 6):
+        for rank, opt in enumerate(opts):
+            opt.step()
+        assert len(broadcasts) == step // 2
+
+    for opt in opts:
+        group = next(g for g in opt.param_groups if g["use_muon"])
+        assert group["gram_reference_samples"]["(4, 8)"] == [0.2]
+        assert group["relative_gram_budgets"]["(4, 8)"] == 3
+
+
 def test_flex_muon_sampling_and_resume(monkeypatch):
     from verl_speco.backends.flex_muon import _GramTrace
 

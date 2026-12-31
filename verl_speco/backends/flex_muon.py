@@ -16,14 +16,32 @@
 import logging
 import math
 from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from statistics import median
 
 import torch
+import torch.distributed as dist
 
 from .optimizers import MuonAdamW
 
 logger = logging.getLogger(__name__)
+
+
+def _dynamic_enabled(config):
+    if not isinstance(config, Mapping):
+        raise ValueError("flex_muon must be a mapping")
+    enabled = config.get("dynamic_ns", False)
+    if type(enabled) is not bool:
+        raise ValueError("flex_muon.dynamic_ns must be a boolean")
+    return enabled
+
+
+def _schedule_values(config, key, default):
+    values = config.get(key, default)
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise ValueError(f"flex_muon.{key} must be a sequence of numbers")
+    return tuple(values)
 
 
 class _GramTrace(torch.overrides.TorchFunctionMode):
@@ -37,7 +55,11 @@ class _GramTrace(torch.overrides.TorchFunctionMode):
     def __torch_function__(self, func, types, args=(), kwargs=None):
         result = func(*args, **(kwargs or {}))
         if func.__name__ == "div_":
-            self.pending = tuple(result.shape)
+            self.pending = (
+                tuple(result.shape)
+                if isinstance(result, torch.Tensor) and result.ndim == 2
+                else None
+            )
         elif self.pending and func.__name__ in ("matmul", "mm"):
             m, n = self.pending
             self.pending = None
@@ -74,6 +96,7 @@ class FlexMuon(MuonAdamW):
 
     @staticmethod
     def partition(muon_params, adamw_params, config):
+        dynamic = _dynamic_enabled(config)
         remaining = []
         for name, param in muon_params:
             parts = name.split(".")
@@ -81,7 +104,7 @@ class FlexMuon(MuonAdamW):
                 adamw_params.append((name, param))
             else:
                 remaining.append((name, param))
-        if config.get("dynamic_ns", False):
+        if dynamic:
             projections = {"q_proj", "k_proj", "v_proj", "o_proj"}
             if not remaining or any(
                 name.rpartition(".")[0].split(".")[-1] not in projections
@@ -93,9 +116,7 @@ class FlexMuon(MuonAdamW):
         return remaining, adamw_params
 
     def __init__(self, muon_params, adamw_params, *, config, **kwargs):
-        self.dynamic = config.get("dynamic_ns", False)
-        if type(self.dynamic) is not bool:
-            raise ValueError("flex_muon.dynamic_ns must be a boolean")
+        self.dynamic = _dynamic_enabled(config)
         self._metrics = {}
         if self.dynamic:
             self.interval = config.get("check_interval", 100)
@@ -104,8 +125,8 @@ class FlexMuon(MuonAdamW):
                 raise ValueError(
                     "flex_muon check_interval and warmup_samples must be positive integers"
                 )
-            self.thresholds = tuple(config.get("ratio_thresholds", (1.5, 3.0)))
-            self.counts = tuple(config.get("ns_steps", (5, 4, 3)))
+            self.thresholds = _schedule_values(config, "ratio_thresholds", (1.5, 3.0))
+            self.counts = _schedule_values(config, "ns_steps", (5, 4, 3))
             if (
                 not self.thresholds
                 or any(
@@ -127,14 +148,14 @@ class FlexMuon(MuonAdamW):
                 )
             kwargs["muon_ns_steps"] = self.counts[0]
         super().__init__(muon_params, adamw_params, **kwargs)
-        logger.warning(
+        logger.info(
             "[FlexMuon] dynamic_ns=%s muon_params=%d adamw_params=%d",
             self.dynamic,
             len(muon_params),
             len(adamw_params),
         )
         if self.dynamic:
-            logger.warning(
+            logger.info(
                 "[FlexMuon] check_interval=%d warmup_samples=%d ratio_thresholds=%s ns_steps=%s",
                 self.interval,
                 self.warmup,
@@ -158,6 +179,9 @@ class FlexMuon(MuonAdamW):
             if param.grad is not None:
                 # Muon transposes tall matrices before orthogonalization.
                 buckets.setdefault(tuple(sorted(param.shape)), []).append(param)
+        # As with the Muon update itself, ranks must agree on active parameters.
+        if not buckets:
+            return
         sample = step % self.interval == 0
         with _GramTrace() if sample else nullcontext() as trace:
             for shape, params in buckets.items():
@@ -187,7 +211,12 @@ class FlexMuon(MuonAdamW):
             samples = history.setdefault(key, [])
             if len(samples) < self.warmup:
                 samples.append(r)
-            if len(samples) == self.warmup:
-                ratio = r / median(samples)
+            if len(samples) >= self.warmup:
+                ratio = r / median(samples[: self.warmup])
                 next_counts[key] = self.counts[bisect_right(self.thresholds, ratio)]
+        # Keep NS iteration counts identical across ranks even at threshold boundaries.
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            schedule = [history, next_counts]
+            dist.broadcast_object_list(schedule, src=0)
+            group["gram_reference_samples"], next_counts = schedule
         group["relative_gram_budgets"] = next_counts
