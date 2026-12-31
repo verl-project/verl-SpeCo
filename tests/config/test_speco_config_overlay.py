@@ -93,6 +93,10 @@ def test_overlay_has_expected_default_drafter_shape() -> None:
     assert drafter.training.collect_hidden_states_from_sgl is False
     assert drafter.training.dspark_confidence_loss_alpha == 0.0
     assert drafter.training.dspark_l1_loss_alpha == 0.9
+    assert drafter.training.ddp_find_unused_parameters is False
+    assert drafter.training.ddp_gradient_as_bucket_view is True
+    assert drafter.training.ddp_bucket_cap_mb is None
+    assert drafter.training.ddp_comm_dtype == "fp32"
     assert drafter.training.collect_hidden_states_from_old_logprob is False
     assert drafter.vllm.allow_lossy_speculative_sampling is False
     assert drafter.training.allow_sglang_prenorm_last_layer is False

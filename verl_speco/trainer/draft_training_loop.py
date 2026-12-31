@@ -56,6 +56,7 @@ from verl_speco.standalone_layer_ids import (
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
     DrafterBaseTrainer,
+    normalize_ddp_comm_dtype,
     resolve_drafter_strategy,
 )
 from verl_speco.trainer.draft_dataset import (
@@ -497,6 +498,78 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
     return lease
 
 
+def _resolve_standalone_ddp_world_size(trainer: Any, world_size: int) -> int:
+    """Resolve the active DDP world size from ``trainer``, falling back to ``world_size``."""
+    if hasattr(trainer, "training_device_mesh") and hasattr(
+        trainer, "training_group_world_size"
+    ):
+        return int(trainer._full_training_world_size())
+    if "_full_training_world_size" in getattr(trainer, "__dict__", {}):
+        return int(trainer._full_training_world_size())
+    full_ws_fn = getattr(type(trainer), "_full_training_world_size", None)
+    if (
+        callable(full_ws_fn)
+        and full_ws_fn is not DrafterBaseTrainer._full_training_world_size
+    ):
+        return int(trainer._full_training_world_size())
+    return int(world_size)
+
+
+def _effective_ddp_comm_dtype(
+    training_cfg: Any,
+    *,
+    drafter_strategy: str,
+    world_size: int,
+) -> str:
+    """Return the active DDP communication dtype for recipe/resume tracking.
+
+    The BF16 DDP comm hook is only installed when the resolved drafter strategy
+    is ``'ddp'`` and gradient reduction spans more than one rank. Non-DDP
+    strategies (e.g. FSDP2) and single-rank DDP return ``'fp32'`` so changing
+    an inactive ``ddp_comm_dtype`` knob does not reject checkpoint resume.
+    """
+    if str(drafter_strategy).strip().lower() != "ddp" or int(world_size) <= 1:
+        return "fp32"
+    return normalize_ddp_comm_dtype(training_cfg.get("ddp_comm_dtype", "fp32"))
+
+
+def _plan_ddp_comm_dtype(training_plan: Any) -> str:
+    """Extract effective DDP communication dtype from a training plan dict."""
+    if not isinstance(training_plan, dict):
+        return "fp32"
+    recipe = training_plan.get("recipe")
+    if not isinstance(recipe, dict):
+        return "fp32"
+    settings = recipe.get("settings")
+    if not isinstance(settings, dict):
+        return "fp32"
+    return normalize_ddp_comm_dtype(settings.get("ddp_comm_dtype", "fp32"))
+
+
+def _validate_resume_ddp_comm_dtype(
+    metadata: Any, training_plan: dict[str, Any]
+) -> None:
+    """Reject resume when effective DDP gradient communication dtype changed."""
+    if not isinstance(metadata, dict):
+        return
+    saved_plan = metadata.get("training_plan")
+    current_dtype = _plan_ddp_comm_dtype(training_plan)
+    if not isinstance(saved_plan, dict):
+        if current_dtype != "fp32":
+            raise ValueError(
+                "Standalone resume training plan changed: checkpoint predates "
+                "DDP communication dtype tracking (default fp32), cannot "
+                f"resume with ddp_comm_dtype={current_dtype!r}"
+            )
+        return
+    saved_dtype = _plan_ddp_comm_dtype(saved_plan)
+    if saved_dtype != current_dtype:
+        raise ValueError(
+            "Standalone resume training plan changed: "
+            f"ddp_comm_dtype saved={saved_dtype!r}, current={current_dtype!r}"
+        )
+
+
 def _share_dspine_target(training_cfg, target_model_path):
     """Publish rank 0's digest only for an identifiable shared checkpoint."""
     response = [None]
@@ -531,6 +604,8 @@ def _standalone_recipe(
     algorithm: str = "",
     draft_model_path: str | None = None,
     shared_target: tuple[str, str] | None = None,
+    drafter_strategy: str | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -645,6 +720,14 @@ def _standalone_recipe(
         selected["step"] = int(training_cfg.get("step", 0) or 0)
     if training_cfg.get("reference_owned_windows", False):
         selected["reference_owned_windows"] = True
+    if drafter_strategy is not None and world_size is not None:
+        ddp_comm_dtype = _effective_ddp_comm_dtype(
+            training_cfg,
+            drafter_strategy=drafter_strategy,
+            world_size=world_size,
+        )
+        if ddp_comm_dtype != "fp32":
+            selected["ddp_comm_dtype"] = ddp_comm_dtype
     feature_store = training_cfg.get("feature_store") or {}
     selected["feature_store"] = {
         key: feature_store.get(key)
@@ -770,6 +853,8 @@ def _standalone_recipe_across_ranks(
     *,
     algorithm: str = "",
     draft_model_path=None,
+    drafter_strategy: str | None = None,
+    ddp_world_size: int | None = None,
 ):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
@@ -805,6 +890,8 @@ def _standalone_recipe_across_ranks(
             algorithm=algorithm,
             draft_model_path=draft_model_path,
             shared_target=shared_target,
+            drafter_strategy=drafter_strategy,
+            world_size=world_size if ddp_world_size is None else ddp_world_size,
         )
         resume_enabled = _standalone_resume_enabled(training_cfg)
     except Exception as exc:  # All ranks must reach the same startup collective.
@@ -824,7 +911,11 @@ def _standalone_recipe_across_ranks(
 
 
 def _validate_resume_optimizer_step(
-    metadata, optimizer_step: int, *, require_sidecar: bool
+    metadata,
+    optimizer_step: int,
+    *,
+    require_sidecar: bool,
+    training_plan: dict[str, Any] | None = None,
 ) -> None:
     if (
         metadata is not None
@@ -837,15 +928,32 @@ def _validate_resume_optimizer_step(
         raise ValueError(
             "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
         )
+    if metadata is None and optimizer_step > 0 and training_plan is not None:
+        current_dtype = _plan_ddp_comm_dtype(training_plan)
+        if current_dtype != "fp32":
+            raise ValueError(
+                "Standalone resume training plan changed: checkpoint restored "
+                "optimizer state without standalone_resume.json (predates BF16 "
+                "DDP communication compression); cannot resume with "
+                f"ddp_comm_dtype={current_dtype!r}"
+            )
 
 
 def _validate_resume_step_across_ranks(
-    metadata, optimizer_step: int, world_size: int, *, require_sidecar: bool
+    metadata,
+    optimizer_step: int,
+    world_size: int,
+    *,
+    require_sidecar: bool,
+    training_plan: dict[str, Any] | None = None,
 ) -> None:
     error = None
     try:
         _validate_resume_optimizer_step(
-            metadata, optimizer_step, require_sidecar=require_sidecar
+            metadata,
+            optimizer_step,
+            require_sidecar=require_sidecar,
+            training_plan=training_plan,
         )
     except ValueError as exc:
         error = str(exc)
@@ -861,6 +969,9 @@ def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> N
         return
     # Validate the saved step format before activation, when the actual step is unknown.
     int(metadata.get("optimizer_step", -1))
+    # Always verify effective DDP comm dtype, including legacy sidecars missing
+    # training_plan or recipe (which predated BF16 DDP compression).
+    _validate_resume_ddp_comm_dtype(metadata, training_plan)
     saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
     if (
         isinstance(saved_plan, dict)
@@ -1476,6 +1587,8 @@ async def _run_standalone_draft_training_async(
             world_size,
             algorithm=algorithm,
             draft_model_path=drafter_cfg.get("model_path"),
+            drafter_strategy=resolve_drafter_strategy(draft_config),
+            ddp_world_size=_resolve_standalone_ddp_world_size(trainer, world_size),
         ),
     }
     if is_dspine:
@@ -1669,6 +1782,7 @@ async def _run_standalone_draft_training_async(
                 initial_optimizer_step,
                 world_size,
                 require_sidecar=feature_store_type in {"tq", "ray_reference"},
+                training_plan=trainer._standalone_training_plan,
             )
         if (
             feature_store_type not in {"tq", "ray_reference"}
