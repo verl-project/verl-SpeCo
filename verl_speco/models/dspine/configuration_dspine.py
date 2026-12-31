@@ -36,6 +36,7 @@ def refinement_head_topk(refine):
 
 
 class DSpineConfig(DFlashConfig):
+    _uses_dflash_attention = False
     # SGLang resolves the Qwen3 backbone from this tag and the drafter from
     # architectures. Keep both intact across SpeCo checkpoint exports.
     model_type = "qwen3"

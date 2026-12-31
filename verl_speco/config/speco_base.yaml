@@ -209,7 +209,9 @@ actor_rollout_ref:
       enable: false
       enable_drafter_training: false
       speculative_algorithm: EAGLE3
-      model_path: /path/to/drafter/model
+      # null initializes a draft for DFlash/DSpark/DFlash2/Domino co-training.
+      # Online rollout requires default_local_dir to be shared across nodes.
+      model_path: null
       checkpoint_path: null
       world_size: 16
 
@@ -378,6 +380,14 @@ actor_rollout_ref:
         # default: it is only needed when a trainable param can miss a gradient.
         ddp_find_unused_parameters: false
         lr: 1e-5
+        # DFlash/DSpark standalone only: Qwen3 -> GQA initialization when model_path=null.
+        # Other backends (including DFlash2 and Domino) reject enabled=true.
+        # Existing draft checkpoints always take precedence.
+        target_init:
+          enabled: false
+          modules: [attention] # attention, qo, kv, layer_norm, mlp
+          layer_map: top # Or one ascending target layer index per draft layer.
+          lr_scale: 1.0 # Copied parameters use lr * lr_scale (AdamW, DDP/FSDP2).
         # Optimizer for drafter training. "adamw" keeps the historical single
         # AdamW over all trainable params. "muon" applies Muon to 2D hidden
         # weight matrices and AdamW to the rest (norms, biases, embeddings,
@@ -483,6 +493,33 @@ actor_rollout_ref:
         dflash_front_position_count: 0
         dflash_hard_sample_ratio: 0.0
         dflash_hidden_size: null
+        # From scratch only. target inherits compatible target attention structure.
+        # Explicit gqa / mla choices are independent of target attention type.
+        # null defaults to GQA. Algorithm prefix overrides shared dflash values.
+        # MLA training: DFlash / DSpark. Target inheritance: standalone only.
+        dflash_draft_attn: null
+        dspark_draft_attn: null
+        dflash2_draft_attn: null
+        domino_draft_attn: null
+        dflash_mla_preset: null  # default (1536/512), glm5 (2048/512)
+        dspark_mla_preset: null
+        dflash_mla_q_lora_rank: null
+        dspark_mla_q_lora_rank: null
+        dflash_mla_kv_lora_rank: null
+        dspark_mla_kv_lora_rank: null
+        dflash_num_key_value_heads: null
+        dspark_num_key_value_heads: null
+        dflash2_num_key_value_heads: null
+        domino_num_key_value_heads: null
+        # Deprecated compatibility aliases. New draft_attn fields win.
+        dflash_target_aware_attn: null
+        dspark_target_aware_attn: null
+        dflash2_target_aware_attn: null
+        domino_target_aware_attn: null
+        # Standalone runtime export: null (local device), vllm or vllm_ascend.
+        export_platform: null
+        dflash2_sliding_window: null
+        domino_sliding_window: null
         dflash_sliding_window: null
         dflash_num_target_layers: 5
         dflash_num_hidden_layers: 1
@@ -561,6 +598,9 @@ actor_rollout_ref:
         dspark_lk_loss_type: alpha
         dspark_lk_hybrid_eta: 3.0
         dspark_l1_chunk_size: 0
+        # Execution-only row limit for full-vocabulary CE/Markov/distribution
+        # losses. Recompute chunks in backward; zero selects the reference path.
+        dspark_loss_chunk_size: 0
         dspark_debug_log: false
         dspark_debug_log_first_n: 2
         dspark_debug_log_interval: 100

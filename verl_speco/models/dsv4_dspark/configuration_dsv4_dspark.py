@@ -170,6 +170,7 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
 
 class DSV4DSparkConfig(DSparkConfig):
     model_type = "dsv4_dspark"
+    _uses_dflash_attention = False
 
     def __init__(
         self,

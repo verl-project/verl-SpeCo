@@ -23,13 +23,10 @@ from verl_speco.models.rope_config import (
     resolve_rope_config,
 )
 
+from .draft_attention import detect_draft_attention, get_draft_attention
+from .rope import DEFAULT_ROPE_THETA, _UNSCALED_ROPE_TYPES
+
 logger = logging.getLogger(__name__)
-
-DEFAULT_ROPE_THETA = 10000.0
-
-# rope_type values that need no long-context scaling beyond the base. mrope is
-# a multimodal position-encoding structure, not a context-length scaling mode.
-_UNSCALED_ROPE_TYPES = frozenset({"default", "", "mrope"})
 
 # rope_type values already warned about, so a per-layer rotary build does not
 # repeat the same line once per decoder layer.
@@ -54,7 +51,7 @@ def is_dspine_config(config: dict) -> bool:
 def _warn_once_if_scaling_is_ignored(source: Any) -> None:
     """Warn when the config asks for RoPE scaling the DFlash draft cannot apply.
 
-    ``DFlashRotaryEmbedding`` takes only a base, so a target using yarn, linear
+    GQA passes only a base, so a target using yarn, linear
     or llama3 scaling gets a draft whose rotary phase diverges from it past the
     original context length. That is invisible for the same reason a defaulted
     base is, so say it once per distinct ``rope_type``. Nested layer-type blocks
@@ -73,15 +70,17 @@ def _warn_once_if_scaling_is_ignored(source: Any) -> None:
         )
 
 
-def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> float:
+def resolve_rope_theta(
+    source: Any, default: float = DEFAULT_ROPE_THETA, *, warn_unscaled: bool = True
+) -> float:
     """Resolve the RoPE base from a v4/v5 config, including nested rope blocks.
 
     transformers 5 moved the base into ``rope_parameters``; Laguna-style configs
     further nest it per layer type. Both spellings are flattened through
     :func:`verl_speco.models.rope_config.resolve_rope_config`.
     """
-
-    _warn_once_if_scaling_is_ignored(source)
+    if warn_unscaled:
+        _warn_once_if_scaling_is_ignored(source)
     base, _scaling = resolve_rope_config(source, default)
     return base
 
@@ -96,6 +95,7 @@ class DFlashConfig(PretrainedConfig):
     """
 
     model_type = "dflash"
+    _uses_dflash_attention = True
 
     def __init__(
         self,
@@ -119,11 +119,21 @@ class DFlashConfig(PretrainedConfig):
         use_sliding_window: bool = False,
         layer_types: Optional[list[str]] = None,
         tie_word_embeddings: bool = False,
+        draft_attn: Optional[str] = None,
         **kwargs,
     ):
         # Transformers can validate YaRN settings during base initialization.
         self.max_position_embeddings = max_position_embeddings
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        if type(self)._uses_dflash_attention:
+            kind = get_draft_attention(
+                detect_draft_attention(kwargs) if draft_attn is None else draft_attn
+            )
+            if type(self).model_type not in kind.draft_models:
+                raise ValueError(
+                    f"draft_attn={kind.name!r} is unavailable for {type(self).model_type}"
+                )
+            self.draft_attn = kind.name
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
@@ -143,12 +153,17 @@ class DFlashConfig(PretrainedConfig):
         }
         if kwargs.get("text_config") is not None:
             rope_source["text_config"] = kwargs["text_config"]
-        self.rope_theta = resolve_rope_theta(rope_source)
+        self.rope_theta = resolve_rope_theta(
+            rope_source,
+            warn_unscaled=getattr(self, "draft_attn", "gqa") == "gqa",
+        )
         self.num_target_layers = num_target_layers
         self.num_context_layers = num_context_layers
         self.target_hidden_size = target_hidden_size
         self.target_num_hidden_layers = target_num_hidden_layers
-        self.target_layer_ids = target_layer_ids
+        self.target_layer_ids = (
+            list(target_layer_ids) if target_layer_ids is not None else None
+        )
         self.mask_token_id = mask_token_id
         self.sliding_window = (
             int(sliding_window) if sliding_window is not None else None
@@ -168,6 +183,22 @@ class DFlashConfig(PretrainedConfig):
                     f"num_hidden_layers={num_hidden_layers}"
                 )
         self.layer_types = layer_types
+        if type(self)._uses_dflash_attention:
+            kind.validate(self)
+            if type(self).model_type == "dflash" and kind.name == "mla":
+                # Training is supported independently of a serving binding.
+                self.architectures = ["DFlashMLATrainingModel"]
+
+    def to_dict(self):
+        config = super().to_dict()
+        if (
+            type(self).model_type == "dflash"
+            and getattr(self, "draft_attn", None) == "mla"
+        ):
+            # HF save_pretrained replaces architectures with the Python model
+            # class name. Keep this unbound training checkpoint unambiguous.
+            config["architectures"] = ["DFlashMLATrainingModel"]
+        return config
 
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):

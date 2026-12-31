@@ -245,6 +245,7 @@ def build_dflash_attention_masks(
     device: torch.device,
     windows: list[int | None],
     document_ids: torch.Tensor | None = None,
+    force_dense: bool = False,
 ):
     """Build the attention masks shared by the DFlash-family training models.
 
@@ -261,7 +262,7 @@ def build_dflash_attention_masks(
     draft_len = num_blocks * block_size
 
     def build(window: int | None):
-        if device.type == "cuda":
+        if device.type == "cuda" and not force_dense:
             # Flex block masks are a CUDA-only affordance; import lazily so
             # this module stays importable without the transformers-backed
             # modeling chain.

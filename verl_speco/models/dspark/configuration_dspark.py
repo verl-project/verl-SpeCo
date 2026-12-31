@@ -14,19 +14,28 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from copy import deepcopy
 from typing import Optional
 
+from verl_speco.draft_attention_runtime import GQA_DSPARK, MLA_DSPARK
 from verl_speco.models.dflash import DFlashConfig
+from verl_speco.models.dflash.draft_attention import draft_attention_fields
+
+from verl_speco.models.dflash.draft_attention.profile import normalize_checkpoint_fields
+from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+
+logger = logging.getLogger(__name__)
 
 # Speculators snapshots nest the transformer architecture under
 # ``transformer_layer_config``; mirror ``convert_speculators_dflash2`` and copy
 # these keys into the flat config used to build the draft model.
 _SPECULATOR_TRANSFORMER_KEYS = (
+    *draft_attention_fields("dspark"),
+    "draft_attn",
     "attention_bias",
     "attention_dropout",
-    "head_dim",
     "hidden_act",
     "hidden_size",
     "initializer_range",
@@ -34,21 +43,11 @@ _SPECULATOR_TRANSFORMER_KEYS = (
     "max_position_embeddings",
     "num_attention_heads",
     "num_hidden_layers",
-    "num_key_value_heads",
     "rms_norm_eps",
     "rope_scaling",
     "rope_theta",
-    "rope_parameters",
+    "qk_head_dim",
     "vocab_size",
-)
-
-# Sliding-window attention knobs live in the same nested config. Lift them too
-# so a checkpoint configured with SWA does not silently fall back to full
-# attention (mirrors ``convert_speculators_dflash2._SLIDING_WINDOW_KEYS``).
-_SPECULATOR_SLIDING_WINDOW_KEYS = (
-    "layer_types",
-    "sliding_window",
-    "use_sliding_window",
 )
 
 
@@ -83,7 +82,11 @@ class DSparkConfig(DFlashConfig):
         # Native vLLM MRV2 dispatches Qwen DSpark by this architecture name.
         # ``DSparkDraftModel`` is registered to the unrelated DeepSeek-V4
         # implementation in current vLLM and is not a safe generic fallback.
-        self.architectures = architectures or ["Qwen3DSparkModel"]
+        self.architectures = (
+            [MLA_DSPARK.architecture]
+            if getattr(self, "draft_attn", None) == "mla"
+            else architectures or [GQA_DSPARK.architecture]
+        )
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
         self.markov_rank = int(markov_rank)
@@ -114,6 +117,45 @@ class DSparkConfig(DFlashConfig):
         # A source checkpoint may predate the confidence head. Training can add the
         # head later, so these live values must win over the preserved source JSON.
         config.update(confidence_config)
+        if (
+            source_config is not None
+            and "aux_hidden_state_layer_ids" in source_config
+            and self.target_layer_ids is not None
+        ):
+            # Source aux IDs address hidden-state outputs. Keep them intact;
+            # standalone target IDs may instead address decoder layers.
+            config["target_layer_ids"] = list(self.target_layer_ids)
+        if getattr(self, "draft_attn", None) == "mla":
+            config["model_type"] = self.model_type
+            active = super().to_dict()
+            for key in (
+                *draft_attention_fields("dspark"),
+                "draft_attn",
+                "architectures",
+                "hidden_size",
+                "intermediate_size",
+                "num_attention_heads",
+                "num_hidden_layers",
+                "rope_theta",
+                "max_position_embeddings",
+                "target_hidden_size",
+                "target_num_hidden_layers",
+                "num_target_layers",
+                "num_context_layers",
+                "target_layer_ids",
+                "markov_rank",
+                "markov_head_type",
+            ):
+                if key in active:
+                    config[key] = active[key]
+            # HF save_pretrained writes the Python training class name into
+            # self.architectures. DSparkDraftModel dispatches to DSV4 in vLLM.
+            config["architectures"] = [MLA_DSPARK.architecture]
+            transformer = config.get("transformer_layer_config")
+            if isinstance(transformer, dict):
+                for key in _SPECULATOR_TRANSFORMER_KEYS:
+                    if key in config:
+                        transformer[key] = deepcopy(config[key])
         return config
 
     def to_diff_dict(self) -> dict:
@@ -124,17 +166,65 @@ class DSparkConfig(DFlashConfig):
     @classmethod
     def from_dspark_dict(cls, config: dict) -> "DSparkConfig":
         source_config = deepcopy(config)
-        internal_config = deepcopy(config)
+        internal_config = deepcopy(
+            normalize_checkpoint_fields(
+                config, (*_SPECULATOR_TRANSFORMER_KEYS, "rope_parameters")
+            )
+        )
         internal_config["model_type"] = cls.model_type
+
+        if isinstance(config.get("transformer_layer_config"), dict):
+            # Read the JSON directly. AutoConfig may have overwritten the
+            # rotary width with the full QK width in external MLA snapshots.
+            qk = internal_config.get("qk_head_dim")
+            nope = internal_config.get("qk_nope_head_dim")
+            rope = internal_config.get("qk_rope_head_dim")
+            if type(qk) is int and type(nope) is int and rope != qk - nope:
+                if qk <= nope or (qk - nope) % 2:
+                    raise ValueError(
+                        "Cannot recover MLA rotary width from qk_head_dim and qk_nope_head_dim"
+                    )
+                logger.warning(
+                    "Restoring checkpoint qk_rope_head_dim=%s from QK=%s minus NoPE=%s",
+                    qk - nope,
+                    qk,
+                    nope,
+                )
+                internal_config["qk_rope_head_dim"] = qk - nope
+            for key, expected in (
+                ("attention_bias", False),
+                ("attention_dropout", 0.0),
+                ("hidden_act", "silu"),
+            ):
+                if internal_config.get(key, expected) != expected:
+                    raise ValueError(
+                        f"Unsupported checkpoint {key}={internal_config[key]!r}"
+                    )
+            draft_vocab = internal_config.get("draft_vocab_size")
+            if draft_vocab is not None and draft_vocab != internal_config.get(
+                "vocab_size"
+            ):
+                raise ValueError(
+                    "Reduced draft_vocab_size requires an unsupported vocabulary mapping"
+                )
+            if internal_config.get("is_causal") is True:
+                raise ValueError(
+                    "Causal checkpoint attention cannot be mapped to bidirectional draft blocks"
+                )
+            if internal_config.get("rope_parameters") is None and isinstance(
+                internal_config.get("rope_scaling"), dict
+            ):
+                params = dict(internal_config["rope_scaling"])
+                params["rope_type"] = params.pop(
+                    "type", params.get("rope_type", "default")
+                )
+                internal_config["rope_parameters"] = params
+
         # Speculators snapshots nest the transformer architecture under
         # ``transformer_layer_config``; normalize it before building the config
         # so the released draft checkpoint matches the constructed model.
         transformer = internal_config.pop("transformer_layer_config", None)
         if isinstance(transformer, dict):
-            for key in _SPECULATOR_TRANSFORMER_KEYS + _SPECULATOR_SLIDING_WINDOW_KEYS:
-                value = transformer.get(key)
-                if value is not None:
-                    internal_config[key] = value
             rope_parameters = transformer.get("rope_parameters")
             if (
                 internal_config.get("rope_theta") is None
@@ -142,13 +232,23 @@ class DSparkConfig(DFlashConfig):
                 and rope_parameters.get("rope_theta") is not None
             ):
                 internal_config["rope_theta"] = rope_parameters["rope_theta"]
-        # Released speculators checkpoints record the auxiliary context layers
-        # under ``aux_hidden_state_layer_ids`` (EAGLE ``output_hidden_states``
-        # indices). That is the same indexing SpeCo uses for the training-side
-        # ``target_layer_ids``, so lift the list verbatim; otherwise
-        # ``_normalize_dflash_config`` silently substitutes an evenly spaced set
-        # that does not match the pretrained ``fc`` projection.
+        # Preserve the released DSpark auxiliary layer IDs without shifting.
         aux_layer_ids = internal_config.get("aux_hidden_state_layer_ids")
+        if aux_layer_ids and any(
+            type(layer_id) is not int or layer_id < 0 for layer_id in aux_layer_ids
+        ):
+            raise ValueError(
+                "Checkpoint auxiliary layers must be nonnegative layer indices"
+            )
+        target_layer_ids = internal_config.get("target_layer_ids")
+        if aux_layer_ids and target_layer_ids is not None:
+            # Older SpeCo exports copied aux IDs verbatim into target IDs.
+            # Preserve that legacy format, while accepting the standalone
+            # decoder/output convention (aux = target + 1) as well.
+            if list(aux_layer_ids) != list(target_layer_ids):
+                normalize_standalone_layer_ids(
+                    "DSPARK", target_layer_ids, aux_layer_ids
+                )
         if internal_config.get("target_layer_ids") is None and aux_layer_ids:
             internal_config["target_layer_ids"] = [
                 int(layer_id) for layer_id in aux_layer_ids

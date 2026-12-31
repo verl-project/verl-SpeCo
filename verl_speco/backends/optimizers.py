@@ -20,6 +20,7 @@ parameter groups while keeping all state in ``self.state``.
 """
 
 import logging
+import math
 from collections.abc import Sequence
 
 import torch
@@ -348,6 +349,81 @@ def _config_betas(config, default: tuple[float, float] = (0.9, 0.95)):
     return betas
 
 
+def _inherited_parameter_groups(model, config, lr):
+    """Resolve copied parameters by identity through DDP/FSDP2 wrappers.
+
+    The saved manifest owns the ratio on resume. Older manifests without a ratio
+    use the requested value, keeping legacy uniform checkpoints single-group.
+    """
+    requested = float((config.get("target_init") or {}).get("lr_scale", 1.0))
+    if not math.isfinite(requested) or requested <= 0:
+        raise ValueError("target_init.lr_scale must be finite and positive")
+    owners = []
+    for module in model.modules():
+        manifest = getattr(
+            getattr(module, "config", None), "target_init_manifest", None
+        )
+        # Decoder layers share the backbone config, including its manifest.
+        # Only the module that owns the layer stack owns the relative names.
+        if isinstance(manifest, dict) and "layers" in module._modules:
+            owners.append((module, manifest))
+    if not owners:
+        if requested != 1.0:
+            raise ValueError(
+                "target_init.lr_scale requires an inherited-weight manifest"
+            )
+        return None
+    if len(owners) != 1:
+        raise ValueError("Expected exactly one draft inherited-weight manifest")
+    owner, manifest = owners[0]
+    scale = float(manifest.get("lr_scale", requested))
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Saved target_init.lr_scale must be finite and positive")
+    if scale == 1.0:
+        return None
+    if _is_fsdp1_wrapped(model):
+        raise ValueError(
+            "target_init.lr_scale requires ddp or fsdp2, not FSDP1 flattened parameters"
+        )
+    inherited_ids = set()
+    for row in manifest["tensors"]:
+        try:
+            parameter = owner.get_parameter(row["destination"])
+        except AttributeError as exc:
+            raise ValueError(
+                f"Missing inherited parameter {row['destination']}"
+            ) from exc
+        inherited_ids.add(id(parameter))
+    inherited, other = [], []
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            (inherited if id(parameter) in inherited_ids else other).append(parameter)
+    if not inherited:
+        raise ValueError(
+            "No trainable inherited parameters found for target_init.lr_scale"
+        )
+    groups = []
+    if other:
+        groups.append({"params": other, "lr": lr, "group_name": "default"})
+    groups.append({"params": inherited, "lr": lr * scale, "group_name": "inherited"})
+    manifest["lr_scale"] = scale
+    logger.info(
+        "Draft learning rates default=%s inherited=%s scale=%s", lr, lr * scale, scale
+    )
+    return groups
+
+
+def drafter_learning_rate_metrics(optimizer):
+    """Keep the legacy metric and expose named groups without hiding their rates."""
+    if optimizer is None or not optimizer.param_groups:
+        return {}
+    metrics = {"drafter/current_lr": float(optimizer.param_groups[0]["lr"])}
+    for group in optimizer.param_groups:
+        if "group_name" in group:
+            metrics[f"drafter/lr_{group['group_name']}"] = float(group["lr"])
+    return metrics
+
+
 def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Optimizer:
     """Build the drafter optimizer based on ``drafter_train_config.optimizer``."""
     optimizer_name = (
@@ -356,13 +432,20 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
     lr = float(drafter_train_config.lr)
     weight_decay = _config_float(drafter_train_config, "weight_decay", 1e-2)
     betas = _config_betas(drafter_train_config)
+    inherited_groups = _inherited_parameter_groups(
+        drafter_model, drafter_train_config, lr
+    )
+    if inherited_groups is not None and optimizer_name != "adamw":
+        raise ValueError(
+            "Differential target_init.lr_scale currently requires optimizer=adamw"
+        )
 
     if optimizer_name == "adamw":
         trainable_params = [
             param for param in drafter_model.parameters() if param.requires_grad
         ]
         return torch.optim.AdamW(
-            trainable_params,
+            inherited_groups if inherited_groups is not None else trainable_params,
             lr=lr,
             betas=betas,
             weight_decay=weight_decay,

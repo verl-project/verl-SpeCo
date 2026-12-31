@@ -222,12 +222,18 @@ def main(config):
         config.rollout.drafter.speculative_algorithm = speculative_algorithm
         config.rollout.drafter.checkpoint_path = _drafter_ckpt_dir
         # Treat empty string and /path/to/* placeholder as unconfigured
-        _raw_model_path = str(config.rollout.drafter.get("model_path") or "")
+        _raw_model_path = str(config.rollout.drafter.get("model_path") or "").strip()
         if not _raw_model_path or _raw_model_path.startswith("/path/to/"):
             config.rollout.drafter.model_path = ""
 
-    # Validate drafter model path when drafter training is enabled
-    if _enable_drafter and not config.rollout.drafter.get("model_path"):
+    # The shared native backends can initialize from the target configuration.
+    from verl_speco.trainer.drafter_initialization import SCRATCH_ALGORITHMS
+
+    if (
+        _enable_drafter
+        and not config.rollout.drafter.get("model_path")
+        and str(speculative_algorithm).strip().upper() not in SCRATCH_ALGORITHMS
+    ):
         raise ValueError(
             "Drafter training is enabled (experiment_type=cotrain) but "
             "rollout.drafter.model_path is empty or a /path/to/ placeholder. "

@@ -1725,7 +1725,9 @@ class DrafterBaseTrainer:
                 )
         metrics["drafter/optimizer_steps_total"] = float(self.optimizer_steps_total)
         if self.optimizer is not None and self.optimizer.param_groups:
-            metrics["drafter/current_lr"] = float(self.optimizer.param_groups[0]["lr"])
+            from verl_speco.backends.optimizers import drafter_learning_rate_metrics
+
+            metrics.update(drafter_learning_rate_metrics(self.optimizer))
 
         count_prefix = f"{prefix}/count_per_position/"
         positions = sorted(
@@ -3229,6 +3231,19 @@ class DrafterBaseTrainer:
             import torch.distributed.checkpoint as dcp
             from verl_speco.trainer.auxiliary_state import DrafterAuxiliaryState
 
+            if is_ddp_wrapped(self.model) and not self.optimizer.state:
+                from torch.distributed.checkpoint.state_dict import (
+                    get_optimizer_state_dict,
+                )
+
+                # DCP needs tensors in its template to restore lazy moments.
+                # Initialize slots through the public API on the plain module.
+                get_optimizer_state_dict(
+                    self.model.module,
+                    self.optimizer,
+                    options=_DrafterOptimizerState._options(),
+                )
+
             auxiliary = DrafterAuxiliaryState(self.model)
             if auxiliary.state_dict():
                 if not metadata["optimizer"].get("auxiliary_model", False):
@@ -3315,6 +3330,11 @@ class DrafterBaseTrainer:
         export_started = time.perf_counter()
         export_model, _ = self._get_pretrained_export_model()
         model_state_dict = self._get_pretrained_export_state_dict()
+        export_weights = getattr(
+            getattr(self, "backend", None), "pretrained_export_weights", None
+        )
+        if model_state_dict and callable(export_weights):
+            model_state_dict = export_weights(export_model.config, model_state_dict)
         export_elapsed = time.perf_counter() - export_started
         if not self._is_checkpoint_leader() or not model_state_dict:
             return None
@@ -3353,6 +3373,10 @@ class DrafterBaseTrainer:
                 float(self.optimizer.param_groups[0]["lr"])
                 if self.optimizer is not None and self.optimizer.param_groups
                 else None
+            ),
+            "optimizer_lrs": (
+                [float(group["lr"]) for group in self.optimizer.param_groups]
+                if self.optimizer is not None else []
             ),
         }
 
