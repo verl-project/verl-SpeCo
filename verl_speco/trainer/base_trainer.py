@@ -1956,7 +1956,11 @@ class DrafterBaseTrainer:
         return self._last_step_metrics
 
     def _reduce_standalone_step_statistics(
-        self, loss_dict: dict[str, Any], *, check_grad_graph: bool = False
+        self,
+        loss_dict: dict[str, Any],
+        *,
+        check_grad_graph: bool = False,
+        selector_terms: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         loss_values = [
             loss_dict[name].detach()
@@ -1974,6 +1978,8 @@ class DrafterBaseTrainer:
             loss_values.append(
                 loss_values[2].new_tensor(float(not local_graph.requires_grad))
             )
+        if selector_terms is not None:
+            loss_values.extend(selector_terms)
         loss_values = torch.stack(loss_values)
         keys, diagnostics = self._pack_training_diagnostics(loss_dict)
         if (
@@ -1983,7 +1989,7 @@ class DrafterBaseTrainer:
         ):
             # Preserve the previous precision and behavior for uncommon dtypes.
             self._record_dflash_training_metrics(loss_dict)
-            if not check_grad_graph:
+            if not check_grad_graph and not selector_terms:
                 return self._reduce_loss_metrics(*loss_values.unbind())
             reduced, world_size = self._reduce_loss_statistics(loss_values)
         else:
@@ -1998,7 +2004,10 @@ class DrafterBaseTrainer:
             )
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(reduced[3].item())
-        return reduced[0], reduced[1], reduced[2], world_size
+        result = (reduced[0], reduced[1], reduced[2], world_size)
+        if selector_terms:
+            return (*result, *reduced[len(loss_values) - 2 : len(loss_values)].unbind())
+        return result
 
     def _get_sp_group(self):
         if self._has_mesh_dim("sp"):
@@ -8961,13 +8970,15 @@ class DrafterBaseTrainer:
         l_n: torch.Tensor,
         *,
         check_grad_graph: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        selector_terms: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
         """All-reduce detached loss/token sums across the SP/DP groups.
 
         Returns the global sums plus the number of ranks that participated in
         the reduction. The all-reduce is detached, so the caller must scale its
         local loss by that world size to cancel FSDP's gradient averaging over
-        the same ranks.
+        the same ranks. For DFlash2 we also return the pooled selector
+        numerator and covered mass, using the same collective.
         """
         values = [l_v.detach(), l_p.detach(), l_n.detach()]
         if check_grad_graph:
@@ -8976,10 +8987,15 @@ class DrafterBaseTrainer:
                     float(not (l_v.requires_grad or l_p.requires_grad))
                 )
             )
+        if selector_terms is not None:
+            values.extend(selector_terms)
         metrics, world_size = self._reduce_loss_statistics(torch.stack(values))
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(metrics[3].item())
-        return metrics[0], metrics[1], metrics[2], world_size
+        result = (metrics[0], metrics[1], metrics[2], world_size)
+        if selector_terms:
+            return (*result, *metrics[-2:].unbind())
+        return result
 
     def _reduce_loss_statistics(
         self, metrics: torch.Tensor
@@ -9084,6 +9100,11 @@ class DrafterBaseTrainer:
                     }
                     if history and not padding_batch:
                         loss_batch["capture_sample_coverage"] = True
+                    if (
+                        self.backend.model_type == "dflash2"
+                        and "preselected_selector_scale" not in loss_batch
+                    ):
+                        loss_batch["separate_selector_loss"] = True
                     loss_options = {}
                     if (
                         getattr(type(self.backend), "window_loss_options", None)
@@ -9145,11 +9166,17 @@ class DrafterBaseTrainer:
 
         # Reduce scalar loss statistics once across SP/DP groups.
         reduce_ts = training_stage_clock(self)
-        graph_options = (
+        graph_options: dict[str, Any] = (
             {"check_grad_graph": True}
             if getattr(self, "_standalone_validate_grad_graph", False)
             else {}
         )
+        selector = loss_dict.get("selector_numerator")
+        if selector is not None:
+            graph_options["selector_terms"] = (
+                selector.detach(),
+                loss_dict["diagnostics"]["selector_weight_count"],
+            )
         if getattr(self, "combine_standalone_metrics", False):
             statistics = self._reduce_standalone_step_statistics(
                 loss_dict, **graph_options
@@ -9157,7 +9184,14 @@ class DrafterBaseTrainer:
             step_accuracy = getattr(self, "_last_step_metrics", None) or {}
         else:
             statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
-        global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+        global_vloss, global_ploss, global_tokens, reduce_world_size = statistics[:4]
+        if selector is not None:
+            # Convert the global covered-token mean to the CE mass used by
+            # the outer trainer. DDP then averages gradients exactly once.
+            global_selector, covered = statistics[4:]
+            scale = global_tokens / covered.clamp_min(1e-6)
+            l_p = l_p + selector * scale
+            global_ploss = global_ploss + global_selector * scale
         self.record_training_timing(
             "timing_s/drafter_reduce_loss", training_stage_clock(self) - reduce_ts
         )

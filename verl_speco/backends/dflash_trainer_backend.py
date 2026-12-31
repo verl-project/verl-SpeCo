@@ -536,7 +536,10 @@ class DFlashTrainingModel(nn.Module):
         preselected_selector_scale: torch.Tensor | None = None,
         dpace_anchor_count: torch.Tensor | None = None,
         separate_lattice_loss: bool = False,
+        separate_selector_loss: bool = False,
     ):
+        if separate_selector_loss and preselected_selector_scale is not None:
+            raise ValueError("Selector loss cannot be both pre-scaled and separate")
         bsz, seq_len = input_ids.shape
         device = input_ids.device
         if label_ids is None:
@@ -916,10 +919,18 @@ class DFlashTrainingModel(nn.Module):
                 active_logits=active_logits,
                 active_targets=active_targets,
                 active_weights=active_weights,
-                loss_scale=preselected_selector_scale,
+                loss_scale=(
+                    active_weights.new_ones(())
+                    if separate_selector_loss
+                    else preselected_selector_scale
+                ),
             )
             if auxiliary_loss is not None:
-                loss = loss + auxiliary_loss
+                if separate_selector_loss:
+                    # Keep the coefficient and the graph, including on empty ranks.
+                    auxiliary_metrics["selector_numerator"] = auxiliary_loss
+                else:
+                    loss = loss + auxiliary_loss
 
         with torch.no_grad():
             correct = torch.zeros_like(binary_eval_mask, dtype=torch.bool)
@@ -1835,6 +1846,8 @@ class DFlashTrainerBackend:
         }
         if self.model_type == "lilicorr":
             part_kwargs["separate_lattice_loss"] = True
+        if self.model_type == "dflash2" and batch.get("separate_selector_loss"):
+            part_kwargs["separate_selector_loss"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -1848,9 +1861,13 @@ class DFlashTrainerBackend:
             **target_norm_kwargs,
             **part_kwargs,
         )
-        lattice_terms = {}
+        auxiliary_terms = {}
+        if "selector_numerator" in diagnostics:
+            auxiliary_terms["selector_numerator"] = diagnostics.pop(
+                "selector_numerator"
+            )
         if "lattice_loss_sum" in diagnostics:
-            lattice_terms = {
+            auxiliary_terms = {
                 "lattice_loss_sum": diagnostics.pop("lattice_loss_sum"),
                 "lattice_token_count": diagnostics["lilicorr_supervised_token_count"],
             }
@@ -1872,7 +1889,7 @@ class DFlashTrainerBackend:
             "loss_per_position": loss_pp.detach(),
             "acc_per_position": acc_pp.detach(),
             "count_per_position": count_pp.detach(),
-            **lattice_terms,
+            **auxiliary_terms,
             "diagnostics": {
                 key: value.detach() if torch.is_tensor(value) else value
                 for key, value in diagnostics.items()

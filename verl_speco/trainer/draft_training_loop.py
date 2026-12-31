@@ -5832,9 +5832,9 @@ async def _reference_training_parts_across_ranks(
         assert part_model is not None
         values, fingerprints = statistics["values"], statistics["fingerprints"]
         if dflash2:
-            # Match the unsplit rank-local objective before the trainer reduces
-            # token-weighted sums across ranks. Selector coverage provides its
-            # own denominator independently of the main CE.
+            # Each part belongs to the same logical batch. Pool coverage over
+            # all parts and ranks before scaling any selector gradients.
+            values, _ = trainer._reduce_loss_statistics(values)
             ce_scale = values[0] / values[1].clamp_min(1e-6)
             selector_scale = values[0] / values[2].clamp_min(1e-6)
         if adaptive:
