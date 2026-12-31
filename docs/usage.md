@@ -109,7 +109,9 @@ Dockerfile also defaults to 0.8 and accepts
 
 Install the rollout engine and accelerator runtime that match the script you
 intend to run, for example vLLM on GPU, SGLang on GPU, or vLLM-Ascend on NPU.
-Those runtime packages are intentionally not pinned by this repository.
+These runtime packages are not installed by SpeCo's pip metadata, and that
+metadata does not constrain their versions; use the Runtime Compatibility table
+below to select a version verified for your backend.
 
 ## Draft Model Support
 
@@ -267,11 +269,11 @@ it. vLLM sizes the convolution block as the bonus token plus
 For SGLang DFlash2, also keep `speculative_algorithm=DFLASH2`: the overlay maps
 it onto SGLang's DFLASH speculative worker, which builds the DFlash2 modules
 from the checkpoint's `DFlash2DraftModel` architecture and `dflash_config`.
-This needs an sglang build from main (no tagged release up to 0.5.18 ships the
+This needs an SGLang build from main (no tagged release up to 0.5.18 ships the
 DFlash2 draft). Note the block contract differs from vLLM: SGLang uses
 `spec_verify_tokens` directly as the DFlash block size, so set
 `spec_verify_tokens = dflash2_block_size` (8 by default; see
-`examples/run_qwen3-8b_drafter_dflash2_sglang.sh`). sglang main also rejects
+`examples/run_qwen3-8b_drafter_dflash2_sglang.sh`). SGLang main also rejects
 `return_hidden_states` for the DFLASH worker, so collect the training hidden
 states from the old-logprob pass
 (`training.collect_hidden_states_from_old_logprob=true`) rather than
@@ -933,8 +935,9 @@ The main mode values are:
 | `collect_only` | Collects rollout features into `feature_store.path` without running drafter training in the PPO/Ray workflow. |
 | `offline` | Reads collected features from `feature_store.path` and trains the drafter with the standalone multi-GPU workflow. |
 
-Offline training supports every drafter family the online workers support:
-EAGLE-1, EAGLE-2, EAGLE-3, DFlash, DSpark, Domino and P-EAGLE.
+The supported drafter training families are: EAGLE-1, EAGLE-2, EAGLE-3, DFlash,
+DFlash2, DSpine, DSpark (including the `DSV4_DSPARK` variant), Domino, P-EAGLE
+and LiLiCorr. DSpine and LiLiCorr are supported for standalone training only.
 
 DSpark offline training can additionally train the confidence head used for
 dynamic draft-length thresholding. Set `dspark_confidence_loss_alpha>0` (for
@@ -1082,7 +1085,7 @@ large file work uses a dedicated executor capped by `hidden.file_concurrency`
 and error-log writes use a separate single-thread executor so large cross-filesystem
 copies cannot starve commits or block the event loop. Cleanup/commit timing separates
 thread queue wait from actual I/O; file concurrency can change when resuming.
-same-filesystem moves avoid hidden-tensor loading and rewriting. Cross-filesystem
+Same-filesystem moves avoid hidden-tensor loading and rewriting. Cross-filesystem
 copies stage to a temporary output file before an atomic rename. Tokens, shapes and
 capture layer counts are always checked; `hidden.validate_outputs=true` (wrapper:
 `VALIDATE_HIDDEN_OUTPUTS=true`) additionally scans the full hidden tensor for NaN/Inf.
