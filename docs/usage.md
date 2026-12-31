@@ -11,11 +11,12 @@ Use the version and runtime guidance below to install SpeCo and run online co-tr
 Install the upstream `verl` release branch specified in
 [`REQUIRED_VERL.txt`](.././REQUIRED_VERL.txt), which is mirrored in
 [`verl_speco/config/speco_base.yaml`](.././verl_speco/config/speco_base.yaml).
-By default, unsupported `verl` versions produce a warning. Set
-`VERL_SPECO_STRICT_VERL=1` to fail closed when the importable `verl` does not
-match the release/v0.8.0, release/v0.9.0, or V1-only API contract described below. The repository
-keeps release/v0.8.0 as the default and CI baseline; release/v0.9.0 is an
-additive compatibility path used by native vLLM MRV2 deployments.
+With drafter rollout enabled, unsupported `verl` versions produce a warning.
+Set `VERL_SPECO_STRICT_VERL=1` to reject installations outside the
+release/v0.8.0, release/v0.9.0, or V1-only API contracts described below.
+Runs with drafting disabled bypass this compatibility check and use verl's
+native runner. The default release and CI baseline is release/v0.8.0.
+Native vLLM MRV2 deployments also use release/v0.9.0.
 
 One typical editable setup is:
 
@@ -30,6 +31,17 @@ git clone https://github.com/verl-project/verl-SpeCo.git
 cd verl-SpeCo
 pip install -e .
 ```
+
+For the tested V1-only configuration, use the upstream verl commit recorded in
+SpeCo’s `REQUIRED_VERL.txt` under `V1_VERL_TESTED_COMMIT`.
+In the SpeCo checkout, install the matching queue dependency:
+
+```bash
+uv pip install -e . 'TransferQueue==0.1.12'
+```
+
+The `transfer-queue` extra pins 0.1.10 for the verl 0.9 configuration.
+See [V1 runner coverage](#verl-v1-runner-phase-1) for the supported training modes.
 
 The editable install exposes the `verl_speco` package without modifying
 `PYTHONPATH`. It also installs the `verl-speco`, `verl-speco-draft-train`, and
@@ -345,9 +357,12 @@ Hardware coverage is synchronous DSpark on vLLM with a fixed or online
 drafter. Async modes, checkpoint restore, and later releases require separate
 validation. Unknown major versions follow the standard warning/strict policy.
 
-On `release/v0.9.0`, SPECO can now enter verl's native V1
-`TransferQueue` trainer with `trainer.use_v1=true`. Fixed-drafter serving and
-online DSpark drafter training support `sync`, `colocate_async`, and
+On `release/v0.9.0`, set `trainer.use_v1=true` to select the V1 trainer.
+SpeCo enables TransferQueue before Ray starts, even when the recipe sets
+`transfer_queue.enable=false`. Strict compatibility checks follow the selected
+runner. Only the legacy SpeCo trainer requires `main_ppo_v0.BaseTaskRunner`.
+
+Fixed-drafter serving and online DSpark drafter training support `sync`, `colocate_async`, and
 `separate_async` with vLLM rollout. The adapter preserves the configured
 agent-loop manager while wrapping vLLM actor workers with SPECO's runtime
 compatibility and draft-weight publication hooks. It does not add Uni-Agent

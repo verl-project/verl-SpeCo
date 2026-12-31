@@ -1169,7 +1169,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                 (drafter_config or rollout.get("drafter", {})).get("enable", False)
             ) and not issubclass(raw, DraftWeightPublishMixin):
                 bases.append(DraftWeightPublishMixin)
-            if not bases:
+            if not bases and getattr(raw, "_speco_runs_v1", False):
                 continue
             wrapped = type(
                 f"SpecoV1{raw.__name__}",
@@ -1177,6 +1177,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                 {
                     "__module__": __name__,
                     "__doc__": raw.__doc__,
+                    "_speco_runs_v1": True,
                     "_speco_drafter_config_env": _serialize_v1_worker_drafter_config(
                         drafter_config or rollout.get("drafter", {})
                     ),

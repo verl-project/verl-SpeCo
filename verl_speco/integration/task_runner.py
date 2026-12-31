@@ -18,42 +18,54 @@ import logging
 import os
 import socket
 from pprint import pprint
+from typing import TYPE_CHECKING
 
 import ray
 from omegaconf import OmegaConf, open_dict
-from verl_speco.integration.drafter_config_env import (
-    SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY,
-    serialize_worker_drafter_config,
-)
+from verl.trainer import main_ppo
 from verl.trainer.ppo.utils import (
     need_critic,
     need_reference_policy,
 )
 from verl.utils.config import validate_config
+from verl_speco.integration.compat import (
+    check_compatible_verl,
+    import_optional_verl_module,
+    resolve_task_runner_api,
+    uses_v1_task_runner,
+)
+from verl_speco.integration.drafter_config_env import (
+    SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY,
+    serialize_worker_drafter_config,
+)
 from verl_speco.integration.opd_cotrain import validate_sync_opd_cotrain_config
 
-try:
+_VERL_TASK_RUNNER_API = resolve_task_runner_api(main_ppo)
+if TYPE_CHECKING:
     from verl.trainer.main_ppo_v0 import BaseTaskRunner as _TaskRunnerBase
-except ModuleNotFoundError as exc:
-    if exc.name != "verl.trainer.main_ppo_v0":
-        raise
-    from verl.trainer import main_ppo
+elif _VERL_TASK_RUNNER_API == "0.9":
+    from verl.trainer import main_ppo_v0
 
-    if hasattr(main_ppo, "TaskRunner"):
-        from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
-
-        _VERL_TASK_RUNNER_API = "0.8"
-    elif hasattr(main_ppo, "TaskRunnerV1"):
-        # TaskRunnerV1 is already a Ray actor. SpeCo wraps its own driver
-        # exactly once and delegates training to the upstream V1 trainer.
-        _TaskRunnerBase = object
-        _VERL_TASK_RUNNER_API = "v1-only"
-    else:
-        raise ImportError("verl exposes no supported PPO task runner") from exc
+    legacy_base = getattr(main_ppo_v0, "BaseTaskRunner", None)
+    _TaskRunnerBase = legacy_base if isinstance(legacy_base, type) else object
+elif _VERL_TASK_RUNNER_API == "0.8":
+    from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
 else:
-    _VERL_TASK_RUNNER_API = "0.9"
+    # TaskRunnerV1 is already a Ray actor. Wrap the SpeCo driver exactly once.
+    _TaskRunnerBase = object
 
 logger = logging.getLogger(__name__)
+
+
+def validate_legacy_task_runner_api() -> None:
+    if _VERL_TASK_RUNNER_API not in {"0.8", "0.9"}:
+        raise RuntimeError(
+            "The legacy trainer requires a verl 0.8 or 0.9 legacy runner"
+        )
+    if _TaskRunnerBase is object:
+        raise ImportError(
+            "SpeCo requires verl.trainer.main_ppo_v0.BaseTaskRunner to extend the legacy runner"
+        )
 
 
 def _serialize_drafter_config(config):
@@ -207,33 +219,30 @@ class SpecoTaskRunner(_TaskRunnerBase):
         from verl_speco.specopd_config import validate_specopd_config
 
         if _VERL_TASK_RUNNER_API == "v1-only":
-            import torch
-            from verl.trainer.constants_ppo import available_physical_cores
             from verl.utils.logging_utils import configure_verl_logging
 
-            threads = available_physical_cores()
-            os.environ["OMP_NUM_THREADS"] = str(threads)
-            torch.set_num_threads(threads)
+            # Some downstream V1 runners predate verl's thread tuning helper.
+            constants = import_optional_verl_module("verl.trainer.constants_ppo")
+            get_core_count = getattr(constants, "available_physical_cores", None)
+            if callable(get_core_count):
+                import torch
+
+                threads = get_core_count()
+                os.environ["OMP_NUM_THREADS"] = str(threads)
+                torch.set_num_threads(threads)
             configure_verl_logging()
 
-        specopd = validate_specopd_config(config)
-        if specopd.enable and _VERL_TASK_RUNNER_API != "0.9":
-            raise RuntimeError(
-                "SpecOPD requires verl release/v0.9.0 for the V1 trainer"
-            )
+        validate_specopd_config(config, runner_api=_VERL_TASK_RUNNER_API)
         validate_sync_opd_cotrain_config(config)
-        from verl_speco.integration.compat import check_compatible_verl
-
-        check_compatible_verl()
         trainer_config = getattr(config, "trainer", None)
         use_v1 = (
             trainer_config.get("use_v1", False)
             if hasattr(trainer_config, "get")
             else getattr(trainer_config, "use_v1", False)
         )
-        if _VERL_TASK_RUNNER_API == "v1-only" or (
-            _VERL_TASK_RUNNER_API == "0.9" and bool(use_v1)
-        ):
+        runs_v1 = uses_v1_task_runner(_VERL_TASK_RUNNER_API, bool(use_v1))
+        check_compatible_verl(runs_v1=runs_v1)
+        if runs_v1:
             # Install this in the task-runner process before V1 creates its
             # LLMServerManager and Ray workers, just as the legacy path does.
             _install_vllm_import_compat_for_task_runner(config)
@@ -367,10 +376,7 @@ class SpecoTaskRunner(_TaskRunnerBase):
                     logger.info("Closed SPECO V1 TransferQueue")
 
     def _run_with_speco_trainer(self, config):
-        if _VERL_TASK_RUNNER_API not in {"0.8", "0.9"}:
-            raise RuntimeError(
-                "The legacy trainer requires a verl 0.8 or 0.9 legacy runner"
-            )
+        validate_legacy_task_runner_api()
         from verl.utils.dataset.rl_dataset import collate_fn
 
         from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer

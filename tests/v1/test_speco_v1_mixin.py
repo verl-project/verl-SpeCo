@@ -1556,6 +1556,7 @@ def test_v1_standalone_actor_keeps_hidden_capture_init_wrapper(monkeypatch):
     )
     trainer._wrap_v1_actor_worker()
     actor = trainer.role_worker_mapping[Role.Actor]
+    assert actor._speco_runs_v1
     assert actor.__mro__[1:4] == (
         VerlNPUVLLMImportCompatMixin, DraftWeightPublishMixin, ActorWorker
     )

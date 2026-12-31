@@ -313,11 +313,6 @@ def test_speco_task_runner_selects_release_specific_legacy_extension_points() ->
         / "task_runner.py"
     ).read_text(encoding="utf-8")
 
-    assert "from verl.trainer.main_ppo_v0 import BaseTaskRunner as _TaskRunnerBase" in source
-    assert "from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase" in source
-    assert "class SpecoTaskRunner(_TaskRunnerBase):" in source
-    assert '_VERL_TASK_RUNNER_API = "0.8"' in source
-    assert '_VERL_TASK_RUNNER_API = "0.9"' in source
     assert "omega_conf_to_dataclass(" in source
     assert "copy_to_local(" in source
     assert "model_config.tokenizer" in source
