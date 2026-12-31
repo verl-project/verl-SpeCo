@@ -1759,8 +1759,21 @@ def test_eagle3_shift_and_final_layer_reuse(tmp_path):
     assert batch["input_ids"].tolist() == [[1, 2, 3]]
     assert batch["loss_mask"].tolist() == [[1, 1, 1]]
     assert batch["position_ids"].tolist() == [[1, 2, 3]]
+    assert batch["sample_lengths"].tolist() == [3]
     torch.testing.assert_close(batch["last_hidden_states"][0], hidden[1:4, 1].bfloat16())
     torch.testing.assert_close(batch["hidden_states"][0], hidden[:3].flatten(1).bfloat16())
+
+
+def test_eagle3_multi_sample_batch_is_padded_not_concatenated(tmp_path):
+    contract = _contract("EAGLE3", reuse_final=True)
+    first, _ = _sample(tmp_path, contract, length=5, index=0)
+    second, _ = _sample(tmp_path, contract, length=3, index=1)
+    batch = prepare_standalone_cpu_batch([first, second], contract, pin_memory=False)
+    assert batch["input_ids"].shape == (2, 3)
+    assert batch["attention_mask"].tolist() == [[1, 1, 1], [1, 0, 0]]
+    assert batch["loss_mask"].tolist() == [[1, 1, 1], [1, 0, 0]]
+    assert batch["sample_lengths"].tolist() == [3, 1]
+    assert batch["sample_lengths"].device.type == "cpu"
 
 
 def test_dflash_window_and_suffix_alignment(tmp_path):

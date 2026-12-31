@@ -22,6 +22,7 @@ import tempfile
 from contextlib import nullcontext
 import hashlib
 import json
+import math
 import os
 import re
 import uuid
@@ -60,7 +61,34 @@ def normalize_standalone_training_plan(plan: Any) -> Any:
     legacy_steps = family in {"EAGLE1", "EAGLE2", "EAGLE3"} and isinstance(
         settings.get("ttt_length"), str
     )
-    if not legacy_steps and "resume_trainer_state_from_checkpoint" not in settings:
+    legacy_eagle3_loss = family == "EAGLE3" and (
+        "eagle3_loss_normalization" not in settings
+        or "eagle3_step_loss_decay" not in settings
+    )
+    normalized_eagle3_loss = dict(settings)
+    if isinstance(normalized_eagle3_loss.get("eagle3_loss_normalization"), str):
+        normalized_eagle3_loss["eagle3_loss_normalization"] = (
+            normalized_eagle3_loss["eagle3_loss_normalization"].strip().lower()
+        )
+    if (
+        "eagle3_step_loss_decay" in normalized_eagle3_loss
+        and not isinstance(normalized_eagle3_loss["eagle3_step_loss_decay"], bool)
+        and normalized_eagle3_loss["eagle3_step_loss_decay"] is not None
+    ):
+        try:
+            decay = float(normalized_eagle3_loss["eagle3_step_loss_decay"])
+        except (TypeError, ValueError):
+            pass
+        else:
+            if math.isfinite(decay):
+                normalized_eagle3_loss["eagle3_step_loss_decay"] = decay
+    canonicalizes_eagle3_loss = normalized_eagle3_loss != settings
+    if (
+        not legacy_steps
+        and "resume_trainer_state_from_checkpoint" not in settings
+        and not legacy_eagle3_loss
+        and not canonicalizes_eagle3_loss
+    ):
         return plan
 
     # Validate the original digest before rewriting a legacy recipe. Preserve
@@ -70,7 +98,7 @@ def normalize_standalone_training_plan(plan: Any) -> Any:
     ).encode("utf-8")
     if hashlib.sha256(encoded).hexdigest() != recipe.get("sha256"):
         return plan
-    settings = dict(settings)
+    settings = normalized_eagle3_loss
     settings.pop("resume_trainer_state_from_checkpoint", None)
     if legacy_steps:
         from verl_speco.models.eagle_ttt import eagle_ttt_length
@@ -78,6 +106,12 @@ def normalize_standalone_training_plan(plan: Any) -> Any:
         settings["ttt_length"] = eagle_ttt_length(
             settings["ttt_length"], single_step=family != "EAGLE3"
         )
+    if family == "EAGLE3":
+        # Recipes saved before D0-1 used the legacy valid-token normalizer and
+        # hard-coded 0.8 depth decay. Current configs explicitly opting into
+        # those values can still resume; default local_mean remains distinct.
+        settings.setdefault("eagle3_loss_normalization", "valid_token_mean")
+        settings.setdefault("eagle3_step_loss_decay", 0.8)
     encoded = json.dumps(
         settings, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")

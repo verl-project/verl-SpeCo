@@ -598,6 +598,27 @@ def _standalone_recipe(
     # The old trainer ignored these flags. Preserve its recipe when the new
     # defaults leave behavior unchanged, but fingerprint inherited opt-ins.
     family = algorithm.strip().upper()
+    if family != "EAGLE3":
+        # These loss settings are EAGLE3-only; keep other algorithms' legacy
+        # recipes identical when shared defaults gain new fields.
+        selected.pop("eagle3_step_loss_decay", None)
+        selected.pop("eagle3_loss_normalization", None)
+    if isinstance(selected.get("eagle3_loss_normalization"), str):
+        selected["eagle3_loss_normalization"] = (
+            selected["eagle3_loss_normalization"].strip().lower()
+        )
+    if (
+        "eagle3_step_loss_decay" in selected
+        and not isinstance(selected["eagle3_step_loss_decay"], bool)
+        and selected["eagle3_step_loss_decay"] is not None
+    ):
+        try:
+            decay = float(selected["eagle3_step_loss_decay"])
+        except (TypeError, ValueError):
+            pass
+        else:
+            if math.isfinite(decay):
+                selected["eagle3_step_loss_decay"] = decay
     if family in {"EAGLE1", "EAGLE2", "EAGLE3"} and "ttt_length" in selected:
         from verl_speco.models.eagle_ttt import eagle_ttt_length
 
@@ -862,6 +883,7 @@ def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> N
     # Validate the saved step format before activation, when the actual step is unknown.
     int(metadata.get("optimizer_step", -1))
     saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
+    training_plan = normalize_standalone_training_plan(training_plan)
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan

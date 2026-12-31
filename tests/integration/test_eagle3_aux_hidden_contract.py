@@ -44,7 +44,7 @@ def _minimal_eagle3_config(**overrides) -> dict:
 
 
 def _install_fake_flash_attn(monkeypatch, calls=None) -> None:
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     import torch.nn.functional as F
 
     from verl_speco.models.eagle import llama_eagle
@@ -355,7 +355,9 @@ def eagle3_ttt_case():
 
     config = LlamaConfig(**_minimal_eagle3_config())
     backend = Eagle3TrainerBackend(OmegaConf.create({
-        "rollout": {"drafter": {"model_path": None, "training": {"use_logits": False}}},
+        "rollout": {"drafter": {"model_path": None, "training": {
+            "use_logits": False, "eagle3_loss_normalization": "valid_token_mean",
+        }}},
         "model": {"path": "unused"},
     }), config)
     backend.target_model = torch.nn.Linear(4, 32, bias=False)
@@ -895,7 +897,8 @@ def test_eagle3_online_scratch_norm_reaches_training(tmp_path, monkeypatch, laye
     save_file({"model.embed_tokens.weight": teacher.embed_tokens.weight.detach(),
                "lm_head.weight": torch.randn(32, 8)}, str(tmp_path / "model.safetensors"))
     training = dict(mode="online", use_logits=False, ttt_length=2, collect_hidden_states_from_old_logprob=True,
-                    eagle3_norm_before_fc=True, eagle3_norm_output=True, eagle3_target_layer_ids=layers)
+                    eagle3_norm_before_fc=True, eagle3_norm_output=True, eagle3_target_layer_ids=layers,
+                    eagle3_loss_normalization="valid_token_mean")
     cfg = OmegaConf.create({
         "rollout": {"drafter": {"model_path": str(tmp_path / "new"), "training": training,
                                 "speculative_algorithm": "EAGLE3"}},
@@ -1124,7 +1127,10 @@ def test_eagle3_padding_is_excluded_before_norm(gap, joint, per, post):
     config = LlamaConfig(**_minimal_eagle3_config(norm_before_fc=joint, fc_norm=per, norm_output=post))
     draft = LlamaForCausalLMEagle3(config)
     backend = Eagle3TrainerBackend(OmegaConf.create({
-        "rollout": {"drafter": {"training": {"use_logits": False, "ttt_length": 2}}},
+        "rollout": {"drafter": {"training": {
+            "use_logits": False, "ttt_length": 2,
+            "eagle3_loss_normalization": "valid_token_mean",
+        }}},
         "model": {"path": "unused"},
     }), config)
     backend.target_model = torch.nn.Linear(4, 32, bias=False)
@@ -1312,7 +1318,10 @@ def test_eagle3_valid_zero_or_shared_eos_is_supervised(pad, steps):
         pad_token_id=pad, eos_token_id=[2, 9] if steps == 2 else 9, norm_output=True))
     draft = LlamaForCausalLMEagle3(config)
     backend = Eagle3TrainerBackend(OmegaConf.create({
-        "rollout": {"drafter": {"training": {"use_logits": False, "ttt_length": steps}}},
+        "rollout": {"drafter": {"training": {
+            "use_logits": False, "ttt_length": steps,
+            "eagle3_loss_normalization": "valid_token_mean",
+        }}},
         "model": {"path": "unused"},
     }), config)
     backend.target_model = torch.nn.Linear(4, 32, bias=False)
@@ -1367,6 +1376,7 @@ def test_eagle3_staged_reference_uses_launcher_mode(monkeypatch):
     model = LlamaForCausalLMEagle3(config)
     cfg = OmegaConf.create({"rollout": {"drafter": {"training": {
         "ttt_length": 3, "use_logits": False, "feature_store": {"type": " TQ "},
+        "eagle3_loss_normalization": "valid_token_mean",
         "transfer_queue": {"expected_feature": {"payload_kind": "vllm_reference"}},
     }}}, "model": {"path": "unused"}})
     training = cfg.rollout.drafter.training

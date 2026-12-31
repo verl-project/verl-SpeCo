@@ -463,6 +463,12 @@ actor_rollout_ref:
         # fp32 temporaries; 0 disables chunking). Chunks are recomputed in backward.
         lk_chunk_size: 1024
         eagle3_ce_loss_alpha: 1.0
+        # EAGLE3 TTT depth weighting: sum_depth decay**depth * step_loss.
+        eagle3_step_loss_decay: 0.8
+        # local_mean divides each depth by its per-sample sequence length and
+        # weights samples equally (DeepSpec/SpecForge); valid_token_mean keeps
+        # the legacy global valid-token normalization.
+        eagle3_loss_normalization: local_mean
         eagle3_lk_loss_alpha: 0.0
         # alpha: -log acceptance; adaptive_hybrid: lambda * KL + (1-lambda) * TV.
         eagle3_lk_loss_type: alpha
