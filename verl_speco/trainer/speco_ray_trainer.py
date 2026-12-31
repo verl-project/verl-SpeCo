@@ -8834,6 +8834,27 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             data = dict(data)
             data.update(latest_rollout_metrics)
         if (
+            isinstance(data, dict)
+            and "training/global_step" in data
+            and "timing_s/gen" in data
+            and "timing_s/step" in data
+        ):
+            # Tracking can run after upstream advances self.global_steps.
+            # Attribute completed timings to the step carried by the log.
+            data = dict(data)
+            from verl_speco.integration.speculation_feedback import collect_feedback
+
+            data.update(
+                collect_feedback(
+                    self,
+                    int(data["training/global_step"]),
+                    data.get("timing_s/gen"),
+                    step_s=data.get("timing_s/step"),
+                    gen_unit=data.get("timing_per_token_ms/gen"),
+                    tail_s=data.get("timing_s/student_decode"),
+                )
+            )
+        if (
             getattr(self, "_speco_ci_result", None) is not None
             and isinstance(data, dict)
             and "training/global_step" in data
@@ -10393,7 +10414,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
             return super().fit()
         finally:
-            self._speco_wait_pending_drafter_checkpoint()
+            from verl_speco.trainer.dataloader_cleanup import shutdown_dataloaders
+
+            try:
+                self._speco_wait_pending_drafter_checkpoint()
+            finally:
+                try:
+                    shutdown_dataloaders(self)
+                except Exception:
+                    logger.exception(
+                        "Unable to close DataLoader workers before Ray teardown"
+                    )
 
     def _speco_checkpoint_pending_quota(self) -> bool:
         """Inspect cached state only; checkpoint retries must not launch work."""

@@ -303,7 +303,9 @@ def test_native_mrv2_example_is_isolated_and_keeps_baseline_parameters() -> None
         "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes",
         "data.val_batch_size",
         "+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode",
-        "+actor_rollout_ref.rollout.drafter.vllm.speculative_config_overrides.enable_adaptive_verification",
+        "actor_rollout_ref.rollout.drafter.workload_aware.enabled",
+        "actor_rollout_ref.rollout.drafter.workload_aware.dynamic_k",
+        "actor_rollout_ref.rollout.drafter.workload_aware.adaptive_verification",
         "actor_rollout_ref.rollout.drafter.training.dspark_confidence_head_alpha",
         "actor_rollout_ref.rollout.drafter.training.dspark_confidence_head_with_markov",
     }
@@ -363,7 +365,9 @@ def test_native_mrv2_example_is_isolated_and_keeps_baseline_parameters() -> None
     assert "dspark_confidence_head_alpha=1.0" in mrv2_source
     assert "dspark_confidence_loss_alpha=1.0" in mrv2_source
     assert "dspark_confidence_head_with_markov=True" in mrv2_source
-    assert "enable_adaptive_verification=True" in mrv2_source
+    assert "workload_aware.enabled=True" in mrv2_source
+    assert "workload_aware.dynamic_k=False" in mrv2_source
+    assert "workload_aware.adaptive_verification=True" in mrv2_source
     assert "additional_config.weight_nz_mode=0" in mrv2_source
     # The V1 dynamic-verify mechanism must not be *configured* on the MRV2 recipe
     # (a header comment may still describe it as the V1 alternative).

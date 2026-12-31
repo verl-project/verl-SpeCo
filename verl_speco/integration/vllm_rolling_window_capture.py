@@ -25,6 +25,7 @@ from uuid import uuid4
 
 import torch
 
+from verl_speco.integration.vllm_rollout_capture_v2 import verification_rows
 from verl_speco.trainer.v1.rollout_hidden_memory import write_window
 from verl_speco.trainer.v1.rollout_hidden_sample import (
     BLOCK_ROWS,
@@ -230,6 +231,7 @@ class Slot:
 
 
 class RolloutCollector:
+    adaptive = False
     expected_layers = ROLLOUT_HIDDEN_LAYERS
 
     def __init__(self, runner, *, flush):
@@ -238,14 +240,9 @@ class RolloutCollector:
         self.done = get_tensor_model_parallel_rank() != 0
         if self.done:
             return
-        if (
-            runner.pcp_manager is not None
-            or runner.pp_handler is not None
-            or runner.adaptive_verification is not None
-        ):
-            raise ValueError(
-                "Rolling hidden capture requires TP-only MRV2 without adaptive verification"
-            )
+        if runner.pcp_manager is not None or runner.pp_handler is not None:
+            raise ValueError("Rolling hidden capture requires TP-only MRV2")
+        self.adaptive = runner.adaptive_verification is not None
         self.directory = Path(os.environ[CAPTURE_DIR_ENV])
         self.capacity = runner.num_speculative_steps + 1
         self.hidden_size = runner.model_config.get_hidden_size()
@@ -412,13 +409,17 @@ class RolloutCollector:
             self.stats["hidden_layout_unavailable"] += len(eligible)
             return
 
+        trimmed = self.adaptive and sum(batch.num_scheduled_tokens) > batch.num_tokens
         for i in eligible:
             req_id = batch.req_ids[i]
             request = self.metadata[req_id]
             session, prompt = request.session, request.prompt
             slot = active.get(req_id)
-            lo, hi = map(int, batch.query_start_loc_np[i : i + 2])
-            count = hi - lo
+            count = (
+                int(batch.num_scheduled_tokens[i])
+                if trimmed
+                else int(batch.query_start_loc_np[i + 1] - batch.query_start_loc_np[i])
+            )
             if count <= 0:
                 continue
             computed = int(batch.num_computed_tokens_np[i])
@@ -480,15 +481,20 @@ class RolloutCollector:
                 occupied[session] += 1
                 self.stats["started"] += 1
 
-            tokens = batch.input_ids[lo:hi]
-            values = tuple(layer[lo:hi] for layer in layers)
+            if trimmed:
+                selection, padding = verification_rows(batch, i, count)
+            else:
+                lo = int(batch.query_start_loc_np[i])
+                selection, padding = slice(lo, lo + count), 0
+            tokens = batch.input_ids[selection]
+            values = tuple(layer[selection] for layer in layers)
             if prefilling:
                 slot.window.add_prefill(computed, tokens, values)
             else:
                 slot.window.add(
-                    batch.positions[lo:hi],
+                    batch.positions[selection],
                     num_sampled[i],
-                    num_rejected[i],
+                    num_rejected[i] + padding if trimmed else num_rejected[i],
                     tokens,
                     sampled_ids[i, :count],
                     values,

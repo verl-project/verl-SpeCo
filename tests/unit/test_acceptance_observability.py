@@ -80,6 +80,7 @@ def _trainer_helpers():
                 in {
                     "_speco_store_rollout_metrics",
                     "_speco_current_step_rollout_metrics",
+                    "_speco_augment_log_data",
                 }
             ],
         )
@@ -91,6 +92,7 @@ def _trainer_helpers():
         "logger": logging.getLogger(__name__),
         "SPECO_VLLM_SPEC_DECODE_EXTRA_PREFIX": runtime.SPECO_VLLM_SPEC_DECODE_EXTRA_PREFIX,
         "_get_nested": runtime._get_nested,
+        "_speco_move_drafter_timing_next_to_update_actor": lambda data: data,
         "SPECO_STUDENT_DECODE_TIME_KEY": SPECO_STUDENT_DECODE_TIME_KEY,
         "SPECO_TEACHER_PREFILL_TIME_KEY": SPECO_TEACHER_PREFILL_TIME_KEY,
     }
@@ -105,6 +107,31 @@ def _trainer_helpers():
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     return namespace
+
+
+@pytest.mark.parametrize("logged_step,current_step", [(3, 3), (3, 4)])
+def test_feedback_uses_completed_log_step(monkeypatch, logged_step, current_step):
+    from verl_speco.integration import speculation_feedback
+
+    driver = _trainer_helpers()["Subject"]()
+    driver.global_steps = current_step
+    driver._speco_freeze_metrics = lambda: {}
+    driver._speco_bubble_profiler_enabled = lambda: False
+    calls = []
+
+    def collect(trainer, step, gen_s, **kwargs):
+        calls.append((step, gen_s, kwargs["step_s"]))
+        return {"speculation_optimizer/feedback_collected": 1}
+
+    monkeypatch.setattr(speculation_feedback, "collect_feedback", collect)
+    data = {"training/global_step": logged_step, "timing_s/gen": 5, "timing_s/step": 10}
+    result = driver._speco_augment_log_data(data, {"rollout/stale": 1})
+    assert calls == [(logged_step, 5, 10)]
+    assert result["speculation_optimizer/feedback_collected"] == 1
+    if current_step != logged_step:
+        assert "rollout/stale" not in result
+    driver._speco_augment_log_data({"validation/score": 1}, {})
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("mode", ["sync", "rollout_idle_worker"])

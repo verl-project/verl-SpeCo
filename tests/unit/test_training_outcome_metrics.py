@@ -118,6 +118,7 @@ def test_from_execution_forwards_confidence_metrics() -> None:
                 "dspark/confidence_loss": 0.5,
                 "dspark/confidence_accept_rate": 0.66,
                 "dspark/confidence_pred_mean": 0.67,
+                "dspark/confidence_calibration_bias": -0.03,
                 "dspark/confidence_weighted_token_count": 128.0,
                 "dspark/ce_loss": 1.5,
                 "dspark/l1_loss": 0.6,
@@ -137,6 +138,7 @@ def test_from_execution_forwards_confidence_metrics() -> None:
     assert outcome.metrics["dspark/confidence_loss"] == 0.5
     assert outcome.metrics["dspark/confidence_accept_rate"] == 0.66
     assert outcome.metrics["dspark/confidence_pred_mean"] == 0.67
+    assert outcome.metrics["dspark/confidence_calibration_bias"] == -0.03
     assert outcome.metrics["dspark/confidence_weighted_token_count"] == 128.0
     assert outcome.metrics["dspark/ce_loss"] == 1.5
     assert outcome.metrics["dspark/l1_loss"] == 0.6

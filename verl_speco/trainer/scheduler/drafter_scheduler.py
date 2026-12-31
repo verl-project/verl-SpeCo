@@ -239,6 +239,7 @@ class DrafterScheduler:
         standalone_training_executor: StandaloneTrainingExecutor | None = None,
     ) -> None:
         self.trigger_policy = IntervalAndBufferTrigger()
+        self.latest_speculation_feedback = None
         self.sync_budget_policy = SyncTrainingBudgetPolicy()
         self.adaptive_controller: AdaptiveScheduleController | None = None
         self._adaptive_pending_publish_step: int | None = None
@@ -1530,6 +1531,10 @@ class DrafterScheduler:
                 f"stop_reason={stop_reason}",
                 flush=True,
             )
+
+    def record_execution_feedback(self, step, metrics):
+        """Keep budget-dependent measurements separate from model quality."""
+        self.latest_speculation_feedback = (step, dict(metrics))
 
     def record_step_metrics(
         self,

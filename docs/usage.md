@@ -970,6 +970,9 @@ head added while fine-tuning an older checkpoint survives a reload.
 
 ### DSpark Adaptive Verification
 
+See the [Dynamic K and Adaptive Verification guide](dynamic_k_and_av.md) for
+verl-SpeCo's batch-size schedules, online optimization, and rollout experiments.
+
 Enabling vLLM-Ascend's confidence-thresholded dynamic verify budget is
 opt-in: on the V1 runner through
 `rollout.engine_kwargs.vllm.additional_config.dynamic_spec_config.method=dspark`
