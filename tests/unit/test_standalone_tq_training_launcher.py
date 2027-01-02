@@ -576,7 +576,11 @@ def test_target_final_layer_id_uses_local_model_config(tmp_path) -> None:
     assert _target_final_layer_id(str(tmp_path), (2, 10, 20)) == 48
 
 
-def test_target_final_layer_id_dsv4_requires_model_config() -> None:
+def test_target_final_layer_id_dsv4_requires_model_config(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "verl_speco.standalone_tq_training_launcher.resolve_cached_hub_num_hidden_layers",
+        lambda _model_path: None,
+    )
     with pytest.raises(ValueError, match="DSV4_DSPARK"):
         _target_final_layer_id(
             "Qwen/Qwen3-8B", (37, 38, 39), algorithm="DSV4_DSPARK"
@@ -585,6 +589,24 @@ def test_target_final_layer_id_dsv4_requires_model_config() -> None:
     assert (
         _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20), algorithm="DSPARK")
         == 23
+    )
+
+    # Warm Hub cache: DSV4_DSPARK still fails closed (even when target_config is
+    # passed), while ordinary DSPARK honors the cached snapshot depth.
+    monkeypatch.setattr(
+        "verl_speco.standalone_tq_training_launcher.resolve_cached_hub_num_hidden_layers",
+        lambda _model_path: 36,
+    )
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(
+            "Qwen/Qwen3-8B",
+            (37, 38, 39),
+            algorithm="DSV4_DSPARK",
+            target_config={"num_hidden_layers": 43},
+        )
+    assert (
+        _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20), algorithm="DSPARK")
+        == 36
     )
 
 
