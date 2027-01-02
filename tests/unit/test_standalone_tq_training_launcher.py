@@ -576,6 +576,246 @@ def test_target_final_layer_id_uses_local_model_config(tmp_path) -> None:
     assert _target_final_layer_id(str(tmp_path), (2, 10, 20)) == 48
 
 
+def test_target_final_layer_id_dsv4_requires_model_config(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "verl_speco.standalone_tq_training_launcher.resolve_cached_hub_num_hidden_layers",
+        lambda _model_path: None,
+    )
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(
+            "Qwen/Qwen3-8B", (37, 38, 39), algorithm="DSV4_DSPARK"
+        )
+    assert _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20)) == 23
+    assert (
+        _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20), algorithm="DSPARK")
+        == 23
+    )
+
+    # Warm Hub cache: DSV4_DSPARK still fails closed (even when target_config is
+    # passed), while ordinary DSPARK honors the cached snapshot depth.
+    monkeypatch.setattr(
+        "verl_speco.standalone_tq_training_launcher.resolve_cached_hub_num_hidden_layers",
+        lambda _model_path: 36,
+    )
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(
+            "Qwen/Qwen3-8B",
+            (37, 38, 39),
+            algorithm="DSV4_DSPARK",
+            target_config={"num_hidden_layers": 43},
+        )
+    assert (
+        _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20), algorithm="DSPARK")
+        == 36
+    )
+
+
+def test_target_final_layer_id_dsv4_local_config_valid_and_broken(tmp_path) -> None:
+    valid = tmp_path / "valid"
+    valid.mkdir()
+    (valid / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 40}), encoding="utf-8"
+    )
+    assert _target_final_layer_id(str(valid), (37, 38, 39), algorithm="DSV4_DSPARK") == 40
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "config.json").write_text(
+        json.dumps({"text_config": {"num_hidden_layers": 0}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(str(broken), (37, 38, 39), algorithm="DSV4_DSPARK")
+
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(str(missing), (37, 38, 39), algorithm="DSV4_DSPARK")
+
+
+@pytest.mark.parametrize(
+    ("depth", "num_target_layers", "expected_target_ids"),
+    (
+        (40, None, (37, 38, 39)),
+        (43, None, (40, 41, 42)),
+        (43, 2, (41, 42)),
+        (40, 4, (36, 37, 38, 39)),
+    ),
+)
+def test_dsv4_pipeline_defaults_to_last_n_target_layers(
+    tmp_path, depth, num_target_layers, expected_target_ids
+) -> None:
+    model_dir = tmp_path / f"target-{depth}"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": depth}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.append("actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK")
+    if num_target_layers is not None:
+        args.append(
+            "actor_rollout_ref.rollout.drafter.training."
+            f"dsv4_dspark_num_target_layers={num_target_layers}"
+        )
+
+    config = resolve_pipeline_config(args, environ={})
+    expected_vllm_ids = tuple(layer_id + 1 for layer_id in expected_target_ids)
+    assert config.target_layer_ids == expected_target_ids
+    assert config.vllm_aux_hidden_state_layer_ids == expected_vllm_ids
+
+    commands = build_pipeline_commands(
+        config,
+        args,
+        ray_address="127.0.0.1:6379",
+        python_executable="python",
+    )
+    encoded = "[" + ",".join(str(layer_id) for layer_id in expected_target_ids) + "]"
+    assert (
+        "actor_rollout_ref.rollout.drafter.training."
+        f"dsv4_dspark_target_layer_ids={encoded}"
+    ) in commands.consumer_overrides
+    speculative = json.loads(
+        commands.vllm[commands.vllm.index("--speculative-config") + 1]
+    )
+    assert speculative["draft_model_config"]["hf_config"][
+        "eagle_aux_hidden_state_layer_ids"
+    ] == list(expected_vllm_ids)
+
+
+def test_dsv4_pipeline_prefers_local_checkpoint_target_layer_ids(tmp_path) -> None:
+    model_dir = tmp_path / "target-43"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 43}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps({"target_layer_ids": [0, 1]}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    config = resolve_pipeline_config(args, environ={})
+
+    assert config.target_layer_ids == (0, 1)
+    assert config.vllm_aux_hidden_state_layer_ids == (1, 2)
+
+
+def test_dsv4_pipeline_infers_checkpoint_context_count(tmp_path) -> None:
+    model_dir = tmp_path / "target-40"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 40}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps({"dflash_config": {"num_context_layers": 2}}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    config = resolve_pipeline_config(args, environ={})
+
+    assert config.target_layer_ids == (38, 39)
+    assert config.vllm_aux_hidden_state_layer_ids == (39, 40)
+
+
+@pytest.mark.parametrize(
+    ("field", "raw_ids", "expected_target_ids"),
+    (
+        ("aux_hidden_state_layer_ids", [2, 6], (1, 5)),
+        ("eagle_aux_hidden_state_layer_ids", [2, 6], (1, 5)),
+        ("target_layer_ids", [6, 8], (5, 7)),
+    ),
+)
+def test_dsv4_pipeline_normalizes_checkpoint_layer_id_sources(
+    tmp_path, field, raw_ids, expected_target_ids
+) -> None:
+    model_dir = tmp_path / "target-8"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps({field: raw_ids}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    config = resolve_pipeline_config(args, environ={})
+
+    assert config.target_layer_ids == expected_target_ids
+    assert config.vllm_aux_hidden_state_layer_ids == tuple(
+        layer_id + 1 for layer_id in expected_target_ids
+    )
+
+
+@pytest.mark.parametrize(
+    "drafter_config",
+    (
+        {
+            "target_layer_ids": [1, 5],
+            "eagle_aux_hidden_state_layer_ids": [3, 7],
+        },
+        {
+            "target_layer_ids": [1, 5],
+            "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+        },
+    ),
+)
+def test_dsv4_pipeline_rejects_conflicting_checkpoint_layer_ids(
+    tmp_path, drafter_config
+) -> None:
+    model_dir = tmp_path / "target-8"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps(drafter_config), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        resolve_pipeline_config(args, environ={})
+
+
 def test_vllm_capture_layer_ids_appends_missing_final_output() -> None:
     assert _vllm_capture_layer_ids((1, 9, 17, 25, 33), 36) == [
         1,
@@ -1569,9 +1809,22 @@ def test_resume_setting_from_args_matches_trainer() -> None:
         )
         is True
     )
+    for setting in ('', '"null"', 'none', '"none"', '""'):
+        assert _standalone_resume_enabled_from_args([f"{trainer_key}={setting}"]) is False
+        assert _standalone_resume_enabled_from_args([f"{scheduler_key}={setting}"]) is False
+        assert _standalone_resume_enabled_from_args([
+            f"{trainer_key}={setting}", f"{scheduler_key}=true",
+        ]) is False
+    assert _standalone_resume_enabled_from_args([f"{trainer_key}=null"]) is True
+    assert _standalone_resume_enabled_from_args([
+        f"{trainer_key}=null", f"{scheduler_key}=false",
+    ]) is False
+    assert _standalone_resume_enabled_from_args([f"{scheduler_key}=null"]) is False
+    assert _standalone_resume_enabled_from_args([f"{trainer_key}=2"]) is True
 
 
-def test_producer_resume_path_follows_resume_setting(tmp_path) -> None:
+@pytest.mark.parametrize("disabled_setting", ["false", '"null"', '""'])
+def test_producer_resume_path_follows_resume_setting(tmp_path, disabled_setting) -> None:
     (tmp_path / "config.json").write_text(
         json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
     )
@@ -1615,8 +1868,7 @@ def test_producer_resume_path_follows_resume_setting(tmp_path) -> None:
 
     disabled_args = [
         *args,
-        "actor_rollout_ref.rollout.drafter.training."
-        "resume_trainer_state_from_checkpoint=false",
+        f"{resume_key}={disabled_setting}",
     ]
     disabled = build_pipeline_commands(
         resolve_pipeline_config(disabled_args, environ={}),

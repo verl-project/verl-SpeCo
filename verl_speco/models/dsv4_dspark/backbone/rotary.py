@@ -21,7 +21,7 @@ from functools import lru_cache
 import torch
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=2)
 def precompute_freqs_cis(
     dim: int,
     seqlen: int,
@@ -30,8 +30,16 @@ def precompute_freqs_cis(
     factor: float,
     beta_fast: float,
     beta_slow: float,
-    device: str = "cpu",
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
+    """Precompute interleaved RoPE tables (YaRN-corrected when factor != 1).
+
+    ``maxsize=2``: the table grows with the longest trained sequence and each
+    entry is ``[seqlen, dim/2]`` fp32 pairs (tens of MB at long context); the
+    module keeps its own copy, so the cache only needs to serve same-length
+    rebuilds (init + EP device move), not the whole growth history.
+    """
+
     def correction_dim(num_rotations: float) -> float:
         return (
             dim

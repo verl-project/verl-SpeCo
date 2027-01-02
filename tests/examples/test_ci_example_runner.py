@@ -479,6 +479,9 @@ def test_npu_workflow_uses_container_independent_result_paths() -> None:
     steps = {step["name"]: step for step in workflow["jobs"]["example"]["steps"]}
     result = "outputs/npu-ci/${{ matrix.drafter }}/result.json"
     assert steps["Run example script"]["env"]["SPECO_CI_RESULT_PATH"] == result
+    assert steps["Run example script"]["env"]["HF_DATASETS_CACHE"] == (
+        "${{ runner.temp }}/speco-datasets-${{ matrix.drafter }}"
+    )
     # Absolute github.workspace paths differ between the host and job container;
     # the runner's container hook only rewrites the first path in a multiline value.
     assert steps["Upload CI result"]["with"]["path"].splitlines() == [

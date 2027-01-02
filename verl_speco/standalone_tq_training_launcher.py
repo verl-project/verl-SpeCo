@@ -60,12 +60,16 @@ from verl_speco.producer.target_config import (
     find_broken_cached_hub_target_config,
     find_broken_local_target_config,
     resolve_cached_hub_num_hidden_layers,
+    resolve_local_num_hidden_layers,
     resolve_local_or_cached_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
     resolve_strict_local_num_hidden_layers,
     target_aux_extraction_spec,
 )
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    normalize_standalone_layer_ids,
+    resolve_checkpoint_layer_ids,
+)
 
 
 def _local_ip() -> str:
@@ -78,12 +82,6 @@ def load_standalone_resume(*args, **kwargs):
     from verl_speco.trainer.standalone_resume import load_standalone_resume as load
 
     return load(*args, **kwargs)
-
-
-def parse_bool_setting(*args, **kwargs):
-    from verl_speco.trainer.standalone_resume import parse_bool_setting as parse
-
-    return parse(*args, **kwargs)
 
 
 logger = logging.getLogger(__name__)
@@ -134,6 +132,9 @@ _ALGORITHM_BLOCK_SIZE_KEYS = {
     "LILICORR": "actor_rollout_ref.rollout.drafter.training.lilicorr_block_size",
     "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_block_size",
 }
+_DSV4_NUM_TARGET_LAYERS_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_num_target_layers"
+)
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
 _BATCH_SIZE_PER_GPU_KEY = (
     "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu"
@@ -327,20 +328,18 @@ def _strip_quotes(value: str) -> str:
     return value
 
 
-def _override_bool(value: str | None, *, default: bool) -> bool:
-    if value is None:
-        return default
-    return parse_bool_setting(_strip_quotes(value), default=default)
-
-
 @lru_cache(maxsize=1)
-def _default_resume_enabled() -> bool:
+def _default_resume_settings() -> dict[str, Any]:
     node: Any = OmegaConf.load(_PRODUCER_CONFIG_PATH)
     training = node["actor_rollout_ref"]["rollout"]["drafter"]["training"]
-    value = training.get("resume_trainer_state_from_checkpoint", None)
-    if value is None:
-        value = training.get("resume_lr_scheduler_from_checkpoint", True)
-    return bool(value)
+    return {
+        key: training[key]
+        for key in (
+            "resume_trainer_state_from_checkpoint",
+            "resume_lr_scheduler_from_checkpoint",
+        )
+        if key in training
+    }
 
 
 def _standalone_resume_enabled_from_args(training_args: Sequence[str]) -> bool:
@@ -352,12 +351,25 @@ def _standalone_resume_enabled_from_args(training_args: Sequence[str]) -> bool:
     explicitly as an override; the resolved value is forwarded to the Consumer.
     """
 
-    raw = _find_override(training_args, _RESUME_TRAINER_STATE_KEY, normalize_key=True)
-    if raw is None or _strip_quotes(raw).strip().lower() in {"", "null", "none"}:
-        raw = _find_override(
-            training_args, _RESUME_LR_SCHEDULER_KEY, normalize_key=True
-        )
-    return _override_bool(raw, default=_default_resume_enabled())
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
+
+    settings = dict(_default_resume_settings())
+    trainer_override = _find_override(training_args, _RESUME_TRAINER_STATE_KEY)
+    scheduler_override = _find_override(training_args, _RESUME_LR_SCHEDULER_KEY)
+    parser = OverridesParser.create()
+    if scheduler_override is not None:
+        settings["resume_lr_scheduler_from_checkpoint"] = parser.parse_override(
+            f"resume={scheduler_override}"
+        ).value()
+        # Preserve the launcher's support for an explicit legacy override.
+        if trainer_override is None:
+            settings["resume_trainer_state_from_checkpoint"] = None
+    if trainer_override is not None:
+        settings["resume_trainer_state_from_checkpoint"] = parser.parse_override(
+            f"resume={trainer_override}"
+        ).value()
+    return resolve_resume_trainer_state(settings)
 
 
 def _single_train_file(value: str | None) -> str:
@@ -389,6 +401,101 @@ def _parse_layer_ids(
     if not result or any(value < 0 for value in result):
         raise ValueError(f"{config_key} must contain non-negative IDs")
     return result
+
+
+@lru_cache(maxsize=1)
+def _default_dsv4_num_target_layers() -> int:
+    node = OmegaConf.load(_PRODUCER_CONFIG_PATH)
+    value = OmegaConf.select(node, _DSV4_NUM_TARGET_LAYERS_KEY, default=3)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{_DSV4_NUM_TARGET_LAYERS_KEY} must be a positive integer")
+    return int(value)
+
+
+def _local_drafter_config(training_args: Sequence[str]) -> dict[str, Any]:
+    """Read a local drafter checkpoint config for layer-ID inheritance hints."""
+
+    raw_path = _find_override(training_args, _DRAFTER_PATH_KEY, normalize_key=True)
+    model_path = _strip_quotes(raw_path or "")
+    if not model_path:
+        return {}
+    config_path = Path(model_path) / "config.json"
+    try:
+        if not config_path.is_file():
+            return {}
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _checkpoint_target_layer_ids(
+    training_args: Sequence[str], num_hidden_layers: int | None
+) -> tuple[int, ...] | None:
+    """Return decoder layer IDs declared by the local drafter checkpoint."""
+
+    config = _local_drafter_config(training_args)
+    if not config:
+        return None
+    resolved = resolve_checkpoint_layer_ids(config, num_hidden_layers=num_hidden_layers)
+    return None if resolved is None else resolved.decoder_ids
+
+
+def _checkpoint_num_context_layers(training_args: Sequence[str]) -> int | None:
+    config = _local_drafter_config(training_args)
+    if not config:
+        return None
+    candidates: list[Mapping[str, Any]] = [config]
+    for child_key in ("dflash_config", "dsv4_dspark_config"):
+        child = config.get(child_key)
+        if isinstance(child, Mapping):
+            candidates.append(child)
+    for candidate in candidates:
+        for key in ("num_context_layers", "dspark_num_target_layers"):
+            value = candidate.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                count = int(value)
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                return count
+    return None
+
+
+def _dsv4_default_target_layer_ids(
+    training_args: Sequence[str], num_hidden_layers: int | None
+) -> tuple[int, ...]:
+    checkpoint_ids = _checkpoint_target_layer_ids(training_args, num_hidden_layers)
+    if checkpoint_ids is not None:
+        return checkpoint_ids
+    if num_hidden_layers is None:
+        raise ValueError(
+            "Cannot derive default target_layer_ids for DSV4_DSPARK without the "
+            "target model depth. Provide a local target config.json "
+            "(num_hidden_layers) or set dsv4_dspark_target_layer_ids explicitly."
+        )
+    if (
+        _find_override(training_args, _DSV4_NUM_TARGET_LAYERS_KEY, normalize_key=True)
+        is not None
+    ):
+        num_target_layers = _positive_int_override(
+            training_args,
+            (_DSV4_NUM_TARGET_LAYERS_KEY,),
+            default=_default_dsv4_num_target_layers(),
+        )
+    else:
+        num_target_layers = (
+            _checkpoint_num_context_layers(training_args)
+            or _default_dsv4_num_target_layers()
+        )
+    if num_target_layers > num_hidden_layers:
+        raise ValueError(
+            f"{_DSV4_NUM_TARGET_LAYERS_KEY}={num_target_layers} exceeds the "
+            f"{num_hidden_layers}-layer target depth"
+        )
+    return tuple(range(num_hidden_layers - num_target_layers, num_hidden_layers))
 
 
 def _resolve_layer_ids(
@@ -434,6 +541,16 @@ def _resolve_layer_ids(
     target_ids = (
         producer_target_ids if producer_target_ids is not None else algorithm_target_ids
     )
+    if (
+        target_ids is None
+        and vllm_ids is None
+        and str(algorithm).strip().upper() == "DSV4_DSPARK"
+    ):
+        # DSV4 DSpark taps the target's last N decoder layers. Unlike the
+        # generic DFlash spread default, this depends on the target depth (and
+        # the checkpoint selection when present), so resolve it before the
+        # shared normalization/consumer override path.
+        target_ids = _dsv4_default_target_layer_ids(training_args, num_hidden_layers)
     normalized_target_ids, normalized_vllm_ids = normalize_standalone_layer_ids(
         algorithm,
         target_ids,
@@ -678,6 +795,7 @@ def _resolve_strict_local_depth(model_path: str) -> int | None:
 def _target_final_layer_id(
     model_path: str,
     target_layer_ids: Sequence[int],
+    algorithm: str | None = None,
     *,
     cache_path: str = "",
     target_config: Any = None,
@@ -687,15 +805,35 @@ def _target_final_layer_id(
 
     Explicitly local snapshots and cached Hub snapshots are validated
     fail-closed first (RFC #169 §5.4, §10) so malformed or depthless snapshots
-    never collapse into a heuristic guess. For genuinely uncached Hub IDs, an
-    already-loaded ``target_config`` and ``cache_path`` are consulted; the
-    ``max(target_layer_ids) + 3`` heuristic is restricted to ``allow_heuristic=True``
-    (dry-run / command-planning paths) and fails closed before launching a real
-    local vLLM service.
+    never collapse into a heuristic guess. For ``DSV4_DSPARK``, auxiliary IDs
+    are algorithm-specific and fail closed unless local depth is known.
+    For genuinely uncached non-DSV4 Hub IDs, an already-loaded ``target_config``
+    and ``cache_path`` are consulted; the ``max(target_layer_ids) + 3``
+    heuristic is restricted to ``allow_heuristic=True`` (dry-run /
+    command-planning paths) and fails closed before launching a real local
+    vLLM service.
     """
-    depth = _resolve_strict_local_depth(model_path)
+    is_dsv4 = str(algorithm or "").strip().upper() == "DSV4_DSPARK"
+    try:
+        depth = _resolve_strict_local_depth(model_path)
+    except ValueError as exc:
+        if not is_dsv4:
+            raise
+        raise ValueError(
+            "Cannot resolve the target final layer for DSV4_DSPARK: "
+            f"{exc}. Provide the target model path with a readable config.json "
+            "(num_hidden_layers) instead of relying on the registry fallback."
+        ) from exc
     if depth is not None:
         return depth
+
+    if is_dsv4:
+        raise ValueError(
+            "Cannot resolve the target final layer for DSV4_DSPARK: "
+            f"{Path(model_path) / 'config.json'} does not exist. Provide the "
+            "target model path with its config.json (num_hidden_layers) "
+            "instead of relying on the registry fallback."
+        )
 
     depth = resolve_cached_hub_num_hidden_layers(model_path)
     if depth is not None:
@@ -833,8 +971,14 @@ def resolve_pipeline_config(
         # Bound layer ids only when a local config yields a depth. A local
         # config that exists but is unusable stays a ``build_pipeline_commands``
         # error (``_resolve_strict_local_depth``), so the saved-hidden depth
-        # check keeps failing closed at the documented place.
-        num_hidden_layers=resolve_local_or_cached_num_hidden_layers(model_path),
+        # check keeps failing closed at the documented place. DSV4_DSPARK
+        # deliberately ignores cached Hub snapshots so auxiliary and final
+        # layers always resolve from the same local snapshot depth.
+        num_hidden_layers=(
+            resolve_local_num_hidden_layers(model_path)
+            if algorithm == "DSV4_DSPARK"
+            else resolve_local_or_cached_num_hidden_layers(model_path)
+        ),
     )
     endpoints = () if data_source == "saved_hidden" else _parse_vllm_endpoints(env)
     return PipelineConfig(
@@ -1727,14 +1871,17 @@ def build_pipeline_commands(
             "localhost",
             "0.0.0.0",
         }
-        # Validate snapshot depth/integrity up front for all algorithms (including
-        # DFLASH2) so malformed or zero-depth local/cached configs always fail closed
-        # before constructing vLLM commands.
-        _resolve_strict_local_depth(config.model_path)
-        resolve_cached_hub_num_hidden_layers(config.model_path)
-        if cache_path:
-            _resolve_strict_local_depth(cache_path)
-            resolve_cached_hub_num_hidden_layers(cache_path)
+        # Validate snapshot depth/integrity up front for non-DSV4 algorithms
+        # (including DFLASH2) so malformed or zero-depth local/cached configs
+        # always fail closed before constructing vLLM commands. DSV4_DSPARK
+        # runs _target_final_layer_id() immediately below to emit DSV4-specific
+        # diagnostics.
+        if config.algorithm != "DSV4_DSPARK":
+            _resolve_strict_local_depth(config.model_path)
+            resolve_cached_hub_num_hidden_layers(config.model_path)
+            if cache_path:
+                _resolve_strict_local_depth(cache_path)
+                resolve_cached_hub_num_hidden_layers(cache_path)
 
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
@@ -1745,6 +1892,7 @@ def build_pipeline_commands(
             final_layer_id = _target_final_layer_id(
                 config.model_path,
                 config.vllm_aux_hidden_state_layer_ids,
+                algorithm=config.algorithm,
                 cache_path=cache_path,
                 target_config=target_config,
                 allow_heuristic=allow_unresolved_depth_heuristic,

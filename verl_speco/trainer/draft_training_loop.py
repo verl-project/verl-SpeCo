@@ -57,7 +57,10 @@ from verl_speco.producer.target_config import (
     find_broken_local_target_config,
     target_aux_extraction_spec,
 )
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    normalize_standalone_layer_ids,
+    resolve_checkpoint_layer_ids,
+)
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
     DrafterBaseTrainer,
@@ -90,7 +93,8 @@ from verl_speco.trainer.standalone_resume import (
     input_content_identity,
     model_cache_content_sha256,
     load_standalone_resume,
-    parse_bool_setting,
+    normalize_standalone_training_plan,
+    resolve_resume_trainer_state,
     save_standalone_resume,
     validate_input_identity,
     validate_standalone_loader_config,
@@ -148,6 +152,30 @@ def _require_matching_rank_records(local, world_size, message):
     records = _gather_rank_records(local, world_size)
     if any(record.get("error") or record != records[0] for record in records):
         raise ValueError(f"{message}: {records}")
+
+
+async def _activate_standalone_across_ranks(trainer, world_size):
+    """Make every rank agree on activation before starting another collective."""
+    try:
+        activated = await trainer.activate_training_model()
+        error = (
+            getattr(trainer, "last_activation_error", None) if not activated else None
+        )
+    except Exception as exc:
+        activated = False
+        error = {"type": type(exc).__name__, "message": str(exc)}
+    records = _gather_rank_records(
+        {"activated": bool(activated), "error": error}, world_size
+    )
+    failed = {
+        rank: record["error"]
+        for rank, record in enumerate(records)
+        if not record["activated"]
+    }
+    if failed:
+        raise RuntimeError(
+            f"Failed to activate standalone drafter trainer across ranks: {failed}"
+        )
 
 
 def _verify_rollback_checkpoint_across_ranks(
@@ -509,6 +537,7 @@ def _standalone_recipe(
     target_model_path: str | None,
     *,
     algorithm: str = "",
+    draft_model_path: str | None = None,
     shared_target: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
@@ -546,7 +575,6 @@ def _standalone_recipe(
         "preserve_prompt_hidden_states",
         "max_seq_len",
         "hidden_state_clip_value",
-        "resume_trainer_state_from_checkpoint",
         "logits_topk",
         "logits_sparse_min_intersection",
         "logits_sparse_min_mass",
@@ -575,6 +603,28 @@ def _standalone_recipe(
         if key in explicit
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
+    # The old trainer ignored these flags. Preserve its recipe when the new
+    # defaults leave behavior unchanged, but fingerprint inherited opt-ins.
+    family = algorithm.strip().upper()
+    if family in {"EAGLE1", "EAGLE2", "EAGLE3"} and "ttt_length" in selected:
+        from verl_speco.models.eagle_ttt import eagle_ttt_length
+
+        selected["ttt_length"] = eagle_ttt_length(
+            selected["ttt_length"], single_step=family != "EAGLE3"
+        )
+    for key in ("eagle3_norm_before_fc", "eagle3_norm_output", "peagle_norm_output"):
+        if selected.get(key) is None:
+            selected.pop(key, None)
+    if (
+        family in {"EAGLE3", "PEAGLE"}
+        and draft_model_path
+        and (Path(draft_model_path) / "config.json").is_file()
+    ):
+        from verl_speco.models.draft_norm import checkpoint_norms
+
+        for key, enabled in checkpoint_norms(draft_model_path, family).items():
+            if enabled:
+                selected.setdefault(key, True)
     if is_dspine:
         from verl_speco.backends.dspine_objective import teacher_schedule_steps
 
@@ -722,7 +772,12 @@ def _standalone_recipe(
 
 
 def _standalone_recipe_across_ranks(
-    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+    training_cfg,
+    target_model_path,
+    world_size,
+    *,
+    algorithm: str = "",
+    draft_model_path=None,
 ):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
@@ -756,13 +811,16 @@ def _standalone_recipe_across_ranks(
             training_cfg,
             target_model_path,
             algorithm=algorithm,
+            draft_model_path=draft_model_path,
             shared_target=shared_target,
         )
+        resume_enabled = _standalone_resume_enabled(training_cfg)
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
         "error": error,
         "sha256": recipe["sha256"] if recipe else None,
+        "resume_enabled": resume_enabled if error is None else None,
         "snapshot_interval": snapshot_interval if error is None else None,
         "snapshot_max_bytes": snapshot_max_bytes if error is None else None,
         "snapshot_init": snapshot_init if error is None else None,
@@ -773,16 +831,45 @@ def _standalone_recipe_across_ranks(
     return recipe
 
 
-def _validate_resume_training_plan(
-    metadata, optimizer_step: int, training_plan: dict[str, Any]
+def _validate_resume_optimizer_step(
+    metadata, optimizer_step: int, *, require_sidecar: bool
 ) -> None:
-    if metadata is None:
-        return
-    if int(metadata.get("optimizer_step", -1)) != optimizer_step:
+    if (
+        metadata is not None
+        and int(metadata.get("optimizer_step", -1)) != optimizer_step
+    ):
         raise ValueError(
             "Standalone resume progress does not match restored optimizer step"
         )
-    saved_plan = metadata.get("training_plan")
+    if require_sidecar and optimizer_step > 0 and metadata is None:
+        raise ValueError(
+            "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
+        )
+
+
+def _validate_resume_step_across_ranks(
+    metadata, optimizer_step: int, world_size: int, *, require_sidecar: bool
+) -> None:
+    error = None
+    try:
+        _validate_resume_optimizer_step(
+            metadata, optimizer_step, require_sidecar=require_sidecar
+        )
+    except ValueError as exc:
+        error = str(exc)
+    _require_matching_rank_records(
+        {"error": error, "step": optimizer_step},
+        world_size,
+        "Standalone resume step differs or failed across ranks",
+    )
+
+
+def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> None:
+    if metadata is None:
+        return
+    # Validate the saved step format before activation, when the actual step is unknown.
+    int(metadata.get("optimizer_step", -1))
+    saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan
@@ -819,13 +906,12 @@ def _validate_resume_training_plan(
 def _load_resume_across_ranks(
     model_path,
     input_path,
-    optimizer_step,
     training_plan,
     world_size,
     *,
+    input_fingerprint=None,
     feature_store_type: str = "tq",
     file_loader_config=None,
-    current_fingerprint=None,
 ):
     """Make local resume failures and differing progress visible on every rank."""
     consumed: set[int] = set()
@@ -836,32 +922,23 @@ def _load_resume_across_ranks(
             raise ValueError(f"{feature_store_type} does not use file_loader_config")
         if not streaming and file_loader_config is None:
             raise ValueError(f"{feature_store_type} requires file_loader_config")
-        consumed, metadata = load_standalone_resume(
-            model_path, input_path=input_path, current_fingerprint=current_fingerprint
-        )
-        if streaming and optimizer_step > 0 and metadata is None:
-            raise ValueError(
-                "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
-            )
-        # Existing file-store trainers validate the loader and cursor only.
-        # DSpine also binds its step-dependent teacher schedule to the plan.
-        if (
-            streaming
-            or str(training_plan.get("algorithm", "")).strip().upper() == "DSPINE"
-        ):
-            _validate_resume_training_plan(metadata, optimizer_step, training_plan)
+        load_kwargs = {"input_path": input_path}
+        if input_fingerprint is not None:
+            load_kwargs["current_fingerprint"] = input_fingerprint
+        consumed, metadata = load_standalone_resume(model_path, **load_kwargs)
+        _validate_resume_training_plan(metadata, training_plan)
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
-        local = {
+        local: dict[str, str | bool | None] = {
             "error": None,
             "progress": digest.hexdigest(),
-            "step": optimizer_step,
-            "plan": training_plan,
+            "metadata": hashlib.sha256(
+                json.dumps(metadata, sort_keys=True).encode("utf-8")
+            ).hexdigest(),
         }
         if not streaming:
             progress = (metadata or {}).get("data_progress")
-            local["data_progress"] = progress
             local["has_sidecar"] = metadata is not None
             if metadata is not None and progress is not None:
                 validate_standalone_loader_config(
@@ -1134,6 +1211,16 @@ def _validate_native_reader(
         )
 
 
+def _resolve_standalone_training_mode(training_cfg) -> str:
+    """Pass the launcher's offline default to the backend and resume checks."""
+    from verl_speco.models.draft_norm import draft_training_mode
+
+    mode = draft_training_mode(training_cfg, default="offline")
+    with open_dict(training_cfg):
+        training_cfg.mode = mode
+    return mode
+
+
 async def _run_standalone_draft_training_async(
     config,
     *,
@@ -1146,6 +1233,7 @@ async def _run_standalone_draft_training_async(
     algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     is_dspine = algorithm.strip().upper() == "DSPINE"
     training_cfg = drafter_cfg.training
+    training_mode = _resolve_standalone_training_mode(training_cfg)
     feature_store_cfg = training_cfg.feature_store
     feature_store_type = (
         str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
@@ -1326,9 +1414,6 @@ async def _run_standalone_draft_training_async(
             tq_cfg=tq_cfg,
             producer_cfg=config.speco.get("standalone_tq_producer") or {},
         )
-    training_mode = (
-        str(training_cfg.get("mode", "offline") or "offline").strip().lower()
-    )
     validate_standalone_training_source(
         training_cfg, scheduled_commands=scheduled_commands
     )
@@ -1368,6 +1453,7 @@ async def _run_standalone_draft_training_async(
         ),
         data_parallel_process_group=None,
         backend=backend,
+        rebuild_lr_scheduler_on_resume=True,
     )
     if lease_snapshot_provider is not None:
         trainer._standalone_lease_snapshot_provider = lease_snapshot_provider
@@ -1397,6 +1483,7 @@ async def _run_standalone_draft_training_async(
             draft_config.model.get("path"),
             world_size,
             algorithm=algorithm,
+            draft_model_path=drafter_cfg.get("model_path"),
         ),
     }
     if is_dspine:
@@ -1498,37 +1585,6 @@ async def _run_standalone_draft_training_async(
         # receives Producer windows. Subprocess/file training logs locally.
         if training_events is None:
             standalone_trackers = _build_standalone_tracking(config, rank=rank)
-        stage_started = time.perf_counter()
-        logger.info(
-            "[standalone rank=%s] activating drafter model algorithm=%s",
-            rank,
-            drafter_cfg.speculative_algorithm,
-        )
-        activated = await trainer.activate_training_model()
-        if not activated:
-            raise RuntimeError(
-                f"Failed to activate standalone drafter trainer on rank={rank}"
-            )
-        logger.info(
-            "[standalone rank=%s] drafter model activated elapsed=%.3fs",
-            rank,
-            time.perf_counter() - stage_started,
-        )
-        if training_cfg.get("_epoch_pipeline"):
-            actual_block_size = getattr(trainer.model_config, "block_size", 16)
-            algorithm = str(drafter_cfg.get("speculative_algorithm", "")).lower()
-            if algorithm in {"dspark", "dsv4_dspark", "dflash2"}:
-                configured_block_size = training_cfg.get(f"{algorithm}_block_size")
-                if configured_block_size is not None:
-                    actual_block_size = configured_block_size
-            if not _all_ranks_true(
-                int(actual_block_size) == epoch_pipeline.planner.config.alignment,
-                trainer.runtime_device,
-            ):
-                raise ValueError("Epoch planner and Consumer block alignment differ")
-        initial_optimizer_step = int(trainer.optimizer_steps_total)
-        optimizer_step = initial_optimizer_step
-        last_saved_step = optimizer_step
         resume_input_path = _standalone_resume_input_path(
             config, feature_store_type, feature_store_cfg
         )
@@ -1572,34 +1628,61 @@ async def _run_standalone_draft_training_async(
                     trainer._standalone_input_fingerprint_provider = (
                         input_fingerprint_provider
                     )
-            if resume_enabled:
-                consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
-                    drafter_cfg.get("model_path"),
-                    resume_input_path,
-                    initial_optimizer_step,
-                    trainer._standalone_training_plan,
-                    world_size,
-                    feature_store_type=feature_store_type,
-                )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(
                 resume_input_path, rank=rank
+            )
+        if resume_enabled:
+            consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
+                drafter_cfg.get("model_path"),
+                resume_input_path,
+                trainer._standalone_training_plan,
+                world_size,
+                input_fingerprint=resume_input_fingerprint,
+                feature_store_type=feature_store_type,
+                file_loader_config=file_loader_config,
+            )
+            saved_plan = (resume_metadata or {}).get("training_plan") or {}
+            trainer._legacy_standalone_optimizer_resume = "recipe" not in saved_plan
+        stage_started = time.perf_counter()
+        logger.info(
+            "[standalone rank=%s] activating drafter model algorithm=%s",
+            rank,
+            drafter_cfg.speculative_algorithm,
+        )
+        await _activate_standalone_across_ranks(trainer, world_size)
+        logger.info(
+            "[standalone rank=%s] drafter model activated elapsed=%.3fs",
+            rank,
+            time.perf_counter() - stage_started,
+        )
+        if training_cfg.get("_epoch_pipeline"):
+            actual_block_size = getattr(trainer.model_config, "block_size", 16)
+            algorithm = str(drafter_cfg.get("speculative_algorithm", "")).lower()
+            if algorithm in {"dspark", "dsv4_dspark", "dflash2"}:
+                configured_block_size = training_cfg.get(f"{algorithm}_block_size")
+                if configured_block_size is not None:
+                    actual_block_size = configured_block_size
+            if not _all_ranks_true(
+                int(actual_block_size) == epoch_pipeline.planner.config.alignment,
+                trainer.runtime_device,
+            ):
+                raise ValueError("Epoch planner and Consumer block alignment differ")
+        initial_optimizer_step = int(trainer.optimizer_steps_total)
+        optimizer_step = initial_optimizer_step
+        last_saved_step = optimizer_step
+        if resume_enabled:
+            _validate_resume_step_across_ranks(
+                resume_metadata,
+                initial_optimizer_step,
+                world_size,
+                require_sidecar=feature_store_type in {"tq", "ray_reference"},
             )
         if (
             feature_store_type not in {"tq", "ray_reference"}
             and resume_enabled
             and resume_input_path is not None
         ):
-            consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
-                drafter_cfg.get("model_path"),
-                resume_input_path,
-                initial_optimizer_step,
-                trainer._standalone_training_plan,
-                world_size,
-                feature_store_type=feature_store_type,
-                file_loader_config=file_loader_config,
-                current_fingerprint=resume_input_fingerprint,
-            )
             if initial_optimizer_step > 0 and resume_metadata is None:
                 logger.warning(
                     "[standalone rank=%s] checkpoint restored optimizer state but has "
@@ -3541,13 +3624,7 @@ def _standalone_resume_enabled(training_cfg: Any) -> bool:
     weights-only initialization must not skip batches from the saved cursor.
     """
 
-    resume_setting = training_cfg.get("resume_trainer_state_from_checkpoint", None)
-    if resume_setting is None:
-        resume_setting = training_cfg.get("resume_lr_scheduler_from_checkpoint", True)
-    if resume_setting is None:
-        # Match base_trainer's bool(None) for an explicit null fallback.
-        return False
-    return parse_bool_setting(resume_setting, default=True)
+    return resolve_resume_trainer_state(training_cfg)
 
 
 def _resolve_input_fingerprint(path: str | None, *, rank: int) -> dict[str, Any] | None:
@@ -4121,6 +4198,30 @@ def _source_target_layer_ids(
     return None
 
 
+def _target_depth_for_layer_validation(trainer: DrafterBaseTrainer) -> int | None:
+    config = getattr(trainer, "config", None)
+    candidates = [
+        getattr(config, "model", None),
+        getattr(getattr(config, "actor_rollout_ref", None), "model", None),
+    ]
+    for model_cfg in candidates:
+        if model_cfg is None:
+            continue
+        model_path = (
+            model_cfg.get("path")
+            if hasattr(model_cfg, "get")
+            else getattr(model_cfg, "path", None)
+        )
+        if not model_path:
+            continue
+        from verl_speco.producer.target_config import resolve_local_num_hidden_layers
+
+        depth = resolve_local_num_hidden_layers(model_path)
+        if depth is not None:
+            return depth
+    return None
+
+
 def _assert_standalone_layer_migration(
     trainer: DrafterBaseTrainer, backend_type: str | None
 ) -> None:
@@ -4143,22 +4244,48 @@ def _assert_standalone_layer_migration(
     _, expected_vllm_ids = normalize_standalone_layer_ids(
         backend_type, launcher_layer_ids, None
     )
-    source_vllm_ids = _source_vllm_aux_layer_ids(source_config)
-    if source_vllm_ids is not None:
-        if source_vllm_ids != list(expected_vllm_ids):
+    depth = _target_depth_for_layer_validation(trainer)
+    child_keys = tuple(
+        dict.fromkeys(
+            (
+                "dflash_config",
+                f"{backend_type}_config",
+                "dspark_config",
+                "dsv4_dspark_config",
+                "eagle_config",
+            )
+        )
+    )
+    resolved = resolve_checkpoint_layer_ids(
+        source_config,
+        num_hidden_layers=depth,
+        child_keys=child_keys,
+    )
+    if resolved is None:
+        return
+    if resolved.output_indexed:
+        if list(resolved.decoder_ids) != list(launcher_layer_ids):
             raise ValueError(
                 "Standalone layer-ID migration mismatch: source checkpoint "
-                f"vLLM IDs are {source_vllm_ids}, but launcher decoder IDs "
+                f"vLLM IDs are {list(resolved.raw_ids)}, but launcher decoder IDs "
                 f"{launcher_layer_ids} imply {list(expected_vllm_ids)}"
             )
         return
-    source_target_ids = _source_target_layer_ids(source_config, backend_type)
-    if source_target_ids is not None and source_target_ids != launcher_layer_ids:
-        raise ValueError(
-            "Cannot safely migrate standalone checkpoint target_layer_ids "
-            f"{source_target_ids}: source config has no explicit vLLM auxiliary "
-            f"IDs and launcher expects {launcher_layer_ids}"
-        )
+    if list(resolved.decoder_ids) == list(launcher_layer_ids):
+        return
+    # Only DSV4 has legacy checkpoints whose decoder IDs were stored with
+    # output-index semantics, and only when the target depth is unreadable.
+    if (
+        depth is None
+        and str(backend_type).strip().lower() == "dsv4_dspark"
+        and list(resolved.raw_ids) == list(expected_vllm_ids)
+    ):
+        return
+    raise ValueError(
+        "Cannot safely migrate standalone checkpoint target_layer_ids "
+        f"{list(resolved.raw_ids)}: source config has no explicit vLLM auxiliary "
+        f"IDs and launcher expects {launcher_layer_ids}"
+    )
 
 
 def _raise_standalone_export_error(trainer: DrafterBaseTrainer) -> None:
@@ -4317,6 +4444,112 @@ def _resolve_target_model_type(
     )
 
 
+_DSV4_ROPE_EXPORT_KEYS = (
+    "dsv4_rope_theta",
+    "dsv4_rope_factor",
+    "dsv4_original_seq_len",
+    "dsv4_beta_fast",
+    "dsv4_beta_slow",
+)
+
+
+def _sync_dsv4_runtime_rope_config(
+    runtime_config: dict[str, Any],
+    variant_config: dict[str, Any],
+    training_config: dict[str, Any],
+) -> None:
+    """Export the effective DSV4 RoPE parameters into standard serving fields.
+
+    The draft backbone rotates with ``dsv4_rope_*``. Keeping the source
+    target's standard ``rope_parameters`` unchanged would make inference use
+    different phases than training whenever those effective values differ.
+    """
+
+    if not any(training_config.get(key) is not None for key in _DSV4_ROPE_EXPORT_KEYS):
+        return
+    for label, config in (
+        ("runtime", runtime_config),
+        ("training", training_config),
+    ):
+        for key in ("rope_scaling", "rope_parameters"):
+            candidate = config.get(key)
+            if isinstance(candidate, dict) and any(
+                isinstance(candidate.get(nested_key), dict)
+                for nested_key in ("main", "compress")
+            ):
+                raise ValueError(
+                    f"DSV4 {label} config {key} uses unsupported nested "
+                    "main/compress RoPE blocks; flatten before exporting."
+                )
+    source_scaling: dict[str, Any] = {}
+    for key in ("rope_scaling", "rope_parameters"):
+        candidate = runtime_config.get(key)
+        if isinstance(candidate, dict):
+            source_scaling.update(candidate)
+    theta = training_config.get("dsv4_rope_theta")
+    if theta is not None:
+        theta_value = float(theta)
+    elif runtime_config.get("rope_theta") is not None:
+        theta_value = float(runtime_config["rope_theta"])
+    elif source_scaling.get("rope_theta") is not None:
+        theta_value = float(source_scaling["rope_theta"])
+    else:
+        theta_value = None
+    factor = training_config.get("dsv4_rope_factor")
+    if factor is None:
+        factor = source_scaling.get("factor")
+    raw_original_seq_len = training_config.get("dsv4_original_seq_len")
+    if raw_original_seq_len is None:
+        raw_original_seq_len = source_scaling.get("original_max_position_embeddings")
+    original_seq_len = (
+        int(raw_original_seq_len) if raw_original_seq_len is not None else 0
+    )
+    beta_fast = training_config.get("dsv4_beta_fast")
+    if beta_fast is None:
+        beta_fast = source_scaling.get("beta_fast")
+    beta_slow = training_config.get("dsv4_beta_slow")
+    if beta_slow is None:
+        beta_slow = source_scaling.get("beta_slow")
+    scaling_active = original_seq_len > 0
+
+    if scaling_active:
+        scaling = dict(source_scaling)
+        for key in ("type", "scaling_type", "rope_theta", "rope_type"):
+            scaling.pop(key, None)
+        scaling["rope_type"] = "yarn"
+        if factor is not None:
+            scaling["factor"] = float(factor)
+        scaling["original_max_position_embeddings"] = original_seq_len
+        if beta_fast is not None:
+            scaling["beta_fast"] = float(beta_fast)
+        if beta_slow is not None:
+            scaling["beta_slow"] = float(beta_slow)
+        runtime_config["rope_scaling"] = dict(scaling)
+        rope_parameters = dict(scaling)
+        if theta_value is not None:
+            rope_parameters["rope_theta"] = theta_value
+        runtime_config["rope_parameters"] = rope_parameters
+    else:
+        # Explicit default RoPE is unscaled: emit only the minimal standard
+        # fields so YaRN-only source keys (mscale, attention_factor, ...) do not
+        # leak into a default config and trip strict transformers/vLLM checks.
+        default_rope: dict[str, Any] = {"rope_type": "default"}
+        if theta_value is not None:
+            default_rope["rope_theta"] = theta_value
+        runtime_config.pop("rope_scaling", None)
+        runtime_config["rope_parameters"] = default_rope
+    if theta_value is not None:
+        runtime_config["rope_theta"] = theta_value
+
+    # Keep the authoritative training values in both internal spellings too,
+    # so reloading the exported config cannot pick up stale source fields.
+    for key in _DSV4_ROPE_EXPORT_KEYS:
+        value = training_config.get(key)
+        if value is not None:
+            runtime_config[key] = deepcopy(value)
+            variant_config[key] = deepcopy(value)
+
+
 def _rewrite_standalone_block_runtime_config(
     trainer: DrafterBaseTrainer,
     checkpoint_path: str,
@@ -4405,11 +4638,37 @@ def _rewrite_standalone_block_runtime_config(
                     f"{launcher_target_layer_ids} imply {expected_vllm_ids}"
                 )
         elif saved_layer_ids not in (None, launcher_target_layer_ids):
-            raise ValueError(
-                "Cannot safely migrate standalone checkpoint target_layer_ids "
-                f"{saved_layer_ids}: source config has no explicit vLLM auxiliary "
-                f"IDs and launcher expects {launcher_target_layer_ids}"
+            depth = _target_depth_for_layer_validation(trainer)
+            child_keys = tuple(
+                dict.fromkeys(
+                    (
+                        "dflash_config",
+                        f"{backend_type}_config",
+                        "dspark_config",
+                        "dsv4_dspark_config",
+                        "eagle_config",
+                    )
+                )
             )
+            resolved_saved = resolve_checkpoint_layer_ids(
+                training_config,
+                num_hidden_layers=depth,
+                child_keys=child_keys,
+            )
+            legacy_saved_ids = (
+                depth is None
+                and str(backend_type).strip().lower() == "dsv4_dspark"
+                and saved_layer_ids == expected_vllm_ids
+            )
+            if not legacy_saved_ids and (
+                resolved_saved is None
+                or list(resolved_saved.decoder_ids) != launcher_target_layer_ids
+            ):
+                raise ValueError(
+                    "Cannot safely migrate standalone checkpoint target_layer_ids "
+                    f"{saved_layer_ids}: source config has no explicit vLLM auxiliary "
+                    f"IDs and launcher expects {launcher_target_layer_ids}"
+                )
         # save_pretrained may have serialized a released speculators config whose
         # target_layer_ids were copied verbatim from output-index aux IDs. The
         # standalone launcher's decoder IDs are authoritative for this run.
@@ -4716,6 +4975,7 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["norm_topk_prob"] = norm_topk_prob
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
+        _sync_dsv4_runtime_rope_config(runtime_config, variant_config, training_config)
 
     if resolved_aux_hidden_state is not None:
         runtime_config["aux_hidden_state"] = resolved_aux_hidden_state
@@ -4735,6 +4995,10 @@ def _rewrite_standalone_block_runtime_config(
         dflash_config["target_layer_ids"] = runtime_target_layer_ids
         if variant_child_key:
             variant_config["target_layer_ids"] = runtime_target_layer_ids
+        if backend_type == "dsv4_dspark":
+            # vLLM CUDA/Ascend DeepSeek-V4 DSpark loaders read this top-level
+            # field directly; keep it in sync with the authoritative selection.
+            runtime_config["dspark_target_layer_ids"] = runtime_target_layer_ids
 
     DrafterBaseTrainer._atomic_json_dump(runtime_config, config_path)
 

@@ -176,8 +176,8 @@ class DSparkConfidenceHead(nn.Module):
 class DSparkDraftModel(DFlashDraftModel):
     config_class = DSparkConfig
 
-    def __init__(self, config: DSparkConfig):
-        super().__init__(config)
+    def __init__(self, config: DSparkConfig, _stack_depth: int | None = None):
+        super().__init__(config, _stack_depth=_stack_depth)
         self.markov_head = build_dspark_markov_head(config)
         self.enable_confidence_head = bool(
             getattr(config, "enable_confidence_head", False)
