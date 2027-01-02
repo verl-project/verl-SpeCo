@@ -632,6 +632,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                             tuple(fc_w.shape),
                         )
                         drafter_config.num_context_layers = inferred
+        elif getattr(drafter_config, "target_layer_ids", None):
+            drafter_config.num_context_layers = len(drafter_config.target_layer_ids)
         normalized = super()._normalize_dflash_config(
             drafter_config,
             target_hf_config,
@@ -705,6 +707,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 )
             )
         target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+        num_context_layers = len(target_layer_ids)
         # Fail closed on out-of-range decoder indices: e.g. the shared default
         # ``[40, 41, 42]`` is valid for a 43-layer DeepSeek-V4 target but points
         # past the end of a 40-layer target.
