@@ -219,6 +219,8 @@ jobs:
 
       - name: Run example script
         env:
+          # The preloaded Hugging Face mount is read-only. Datasets writes locks and Arrow files.
+          HF_DATASETS_CACHE: ${{ runner.temp }}/speco-datasets-${{ matrix.drafter }}
           PYTHONPATH: /usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/usr/local/Ascend/cann-9.0.0/python/site-packages:${{ github.workspace }}
           SPECO_TARGET_MODEL: ${{ steps.models.outputs.target_model }}
           SPECO_EAGLE3_DRAFT_MODEL: ${{ steps.models.outputs.draft_model }}

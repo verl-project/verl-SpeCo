@@ -37,15 +37,11 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
     def __init__(self, config: DSV4DSparkConfig) -> None:
         bb = _BackboneConfig(config)
         # The parent builds a DFlash decoder stack sized by ``num_hidden_layers``;
-        # the DSV4 backbone replaces it entirely. Zero the depth only for the
-        # parent call so we never materialize the unused DFlash layers, then
-        # restore it (the backbone modules read ``num_hidden_layers`` too).
+        # the DSV4 backbone replaces it entirely, so pass a private depth of 0
+        # instead of zeroing the shared config object (the backbone modules read
+        # ``num_hidden_layers`` too, and the model depth is restored below).
         draft_depth = int(config.num_hidden_layers)
-        try:
-            config.num_hidden_layers = 0
-            super().__init__(config)
-        finally:
-            config.num_hidden_layers = draft_depth
+        super().__init__(config, _stack_depth=0)
         # Restore the parent's depth attribute: the zero-depth ``super().__init__``
         # above left ``self.num_layers`` at 0, but the model depth is ``draft_depth``
         # (self-describing attribute, not to be confused with ``config``).
@@ -90,7 +86,7 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                 bb.rope_factor,
                 bb.beta_fast,
                 bb.beta_slow,
-                device=self.freqs_cis.device.type,
+                device=self.freqs_cis.device,
             )
         ).contiguous()
 
@@ -165,9 +161,12 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         if resolved_key is not None:
             embedding_key = resolved_key
         else:
-            # Never bind an unrecognized-prefix ``*.embed_tokens.weight`` tensor,
-            # and do not silently fall back to ``embed.weight`` when multiple or
-            # unrecognized ``embed_tokens.weight`` keys are present.
+            # Accept the exact SpeCo training-wrapper key
+            # ``draft_model.embed_tokens.weight`` only when it is the sole
+            # ``*.embed_tokens.weight`` entry; otherwise fail closed on any
+            # unrecognized auxiliary prefix (e.g. ``audio_tower.``,
+            # ``projector.``, ``mtp.``) and never silently fall back to
+            # ``embed.weight`` when unrecognized ``embed_tokens`` keys exist.
             unrecognized_embed_tokens = sorted(
                 {
                     key
@@ -176,29 +175,32 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                     or key == "embed_tokens.weight"
                 }
             )
-            if unrecognized_embed_tokens:
+            if unrecognized_embed_tokens == ["draft_model.embed_tokens.weight"]:
+                embedding_key = "draft_model.embed_tokens.weight"
+            elif unrecognized_embed_tokens:
                 raise FileNotFoundError(
                     f"{embedding_key!r} not found in any index.json under "
                     f"{model_path} (embedding candidates: {unrecognized_embed_tokens})"
                 )
-            # ModelSlim/W8A8 targets publish the top-level target embedding as
-            # ``embed.weight`` (no ``embed_tokens``). Accept only exact
-            # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
-            # embeddings can never be selected by a suffix match.
-            top_level = sorted(
-                {
-                    key
-                    for key in all_keys
-                    if key in ("embed.weight", "model.embed.weight")
-                }
-            )
-            if len(top_level) != 1:
-                raise FileNotFoundError(
-                    f"{embedding_key!r} not found in any index.json under "
-                    f"{model_path} (embedding candidates: []; "
-                    f"top-level candidates: {top_level})"
+            else:
+                # ModelSlim/W8A8 targets publish the top-level target embedding as
+                # ``embed.weight`` (no ``embed_tokens``). Accept only exact
+                # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
+                # embeddings can never be selected by a suffix match.
+                top_level = sorted(
+                    {
+                        key
+                        for key in all_keys
+                        if key in ("embed.weight", "model.embed.weight")
+                    }
                 )
-            embedding_key = top_level[0]
+                if len(top_level) != 1:
+                    raise FileNotFoundError(
+                        f"{embedding_key!r} not found in any index.json under "
+                        f"{model_path} (embedding candidates: []; "
+                        f"top-level candidates: {top_level})"
+                    )
+                embedding_key = top_level[0]
 
         # Several indexes can repeat the same key (e.g. a quantized and a
         # dequantized index). Accept them only when they agree on the shard:

@@ -25,6 +25,7 @@ from transformers import (
 
 from .dflash import DFlashConfig
 from .dflash.configuration_dflash import is_dspine_config
+from .draft_norm import eagle3_checkpoint_layer_ids, eagle3_target_layer_ids
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
 from .rope_config import resolve_rope_config, strip_mrope_config
 
@@ -59,48 +60,8 @@ _LILICORR_ARCHITECTURE_ALIASES = {
 }
 
 
-def _normalize_int_list(value):
-    if value is None:
-        return None
-    if isinstance(value, int):
-        return [int(value)]
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            return None
-        if raw.startswith("["):
-            value = json.loads(raw)
-        else:
-            value = [part.strip() for part in raw.split(",") if part.strip()]
-    return [int(item) for item in list(value)]
-
-
-def _first_present_eagle3_layer_ids(config: dict):
-    eagle_config = config.get("eagle_config")
-    candidates = []
-    if isinstance(eagle_config, dict):
-        candidates.extend(
-            [
-                eagle_config.get("target_hidden_layer_ids"),
-                eagle_config.get("eagle_aux_hidden_state_layer_ids"),
-            ]
-        )
-    candidates.extend(
-        [
-            config.get("target_hidden_layer_ids"),
-            config.get("eagle_aux_hidden_state_layer_ids"),
-            config.get("target_layer_ids"),
-        ]
-    )
-    for candidate in candidates:
-        layer_ids = _normalize_int_list(candidate)
-        if layer_ids is not None:
-            return layer_ids
-    return None
-
-
 def _normalize_eagle3_config_dict(config: dict) -> dict:
-    layer_ids = _first_present_eagle3_layer_ids(config)
+    layer_ids = eagle3_checkpoint_layer_ids(config)
     if layer_ids is not None:
         configured_count = config.get("num_aux_hidden_states")
         if configured_count is not None and int(configured_count) != len(layer_ids):
@@ -271,6 +232,22 @@ def eagle3_draft_config_from_target(
     # The EAGLE3 draft is a single decoder layer; target layer-type layouts are
     # not applicable and would fail LlamaConfig's layer_types validation.
     config.pop("layer_types", None)
+    # These describe a draft, not the target's text backbone. Inheriting
+    # nested layer IDs would override the trainer's explicit selection.
+    for key in (
+        "eagle_config",
+        "dflash_config",
+        "target_hidden_layer_ids",
+        "target_layer_ids",
+        "eagle_aux_hidden_state_layer_ids",
+        "num_aux_hidden_states",
+        "use_aux_hidden_state",
+        "norm_output",
+        "norm_before_fc",
+        "fc_norm",
+        "use_aux_norm",
+    ):
+        config.pop(key, None)
     target_hidden_size = _config_value(source_config, "hidden_size")
     if target_hidden_size is None:
         target_hidden_size = getattr(target_config, "hidden_size", None)
@@ -287,9 +264,7 @@ def eagle3_draft_config_from_target(
         }
     )
     if target_layer_ids is not None:
-        layer_ids = _normalize_int_list(target_layer_ids)
-        if not layer_ids:
-            raise ValueError("EAGLE3 target_layer_ids must not be empty")
+        layer_ids = eagle3_target_layer_ids(target_layer_ids)
         config["target_hidden_layer_ids"] = layer_ids
         config["eagle_aux_hidden_state_layer_ids"] = layer_ids
 

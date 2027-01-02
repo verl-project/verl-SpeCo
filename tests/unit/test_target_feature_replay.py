@@ -413,6 +413,79 @@ def test_final_norm_loader_requires_checkpoint_weight(tmp_path):
         load_vllm_final_norm(str(tmp_path), dtype=torch.float32)
 
 
+def _eagle3_file_replay_config(tmp_path, monkeypatch, layers, *, paired=False, depth=12):
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+
+    LlamaConfig(num_hidden_layers=depth, hidden_size=8, num_attention_heads=2).save_pretrained(tmp_path)
+    norm = torch.nn.RMSNorm(8)
+    monkeypatch.setattr(
+        "verl_speco.trainer.target_feature_replay.load_vllm_final_norm", lambda *a, **kw: norm
+    )
+    training = {
+        "target_feature_replay": {"backend": "vllm_file", "dtype": "float32"},
+        "old_logprob_hidden_capture_impl": "forward_hook",
+        "collect_hidden_states_from_old_logprob": paired,
+        "eagle3_target_layer_ids": layers,
+    }
+    drafter = {"speculative_algorithm": "EAGLE3", "training": training}
+    actor = {"model": {"path": str(tmp_path)}, "rollout": {"drafter": drafter}}
+    return OmegaConf.create({"actor_rollout_ref": actor}), norm
+
+
+@pytest.mark.parametrize(
+    "layers, paired, depth, error",
+    [
+        ([0, 12], True, 12, "final norm"),
+        ([0, 13], False, 12, "target_layer_ids"),
+        ([12, 4], False, 12, "strictly increasing"),
+        ([-1, 4], False, 12, "strictly increasing"),
+        ([4, 0], False, 12, "strictly increasing"),
+        ([4, 4], False, 12, "strictly increasing"),
+        ([12, -1], False, 12, "strictly increasing"),
+        (None, False, 6, "strictly increasing"),  # Default outputs [2, 3, 3].
+    ],
+)
+def test_eagle3_file_replay_rejects_invalid_outputs(tmp_path, monkeypatch, layers, paired, depth, error):
+    config, _ = _eagle3_file_replay_config(tmp_path, monkeypatch, layers, paired=paired, depth=depth)
+    with pytest.raises(ValueError, match=error):
+        TargetFeatureReplayer(config, rank=0, world_size=1, device=torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    "layers, resolved",
+    [([0, 4], [0, 4]), ([0, 12], [0, 12]), ([0, 4, 12], [0, 4, 12]), ([4, -1], [4, 12])],
+)
+def test_eagle3_file_replay_uses_output_indices(tmp_path, monkeypatch, layers, resolved):
+    config, norm = _eagle3_file_replay_config(tmp_path, monkeypatch, layers)
+    replay = TargetFeatureReplayer(config, rank=0, world_size=1, device=torch.device("cpu"))
+    assert replay.target_layer_ids == resolved
+    ids = torch.arange(4)
+    sample = DraftReplaySample(
+        input_ids=ids, loss_mask=torch.ones(4), attention_mask=torch.ones(4),
+        position_ids=ids, feature_positions=ids, draft_position_ids=ids + 1,
+    )
+    # Output 0 is the embedding. Reuse the raw final residual only when selected.
+    raw = torch.arange(4 * 4 * 8, dtype=torch.float32).reshape(4, 4, 8)
+
+    def convert(blocks):
+        return replay._feature_from_vllm_payload(
+            sample, {"token_ids": ids, "hidden_states": blocks}, prompt_ids=ids.tolist(), source="test"
+        )
+
+    # A stale server can return [0, 4, 7, 12]. Never take slot 7 for the teacher.
+    with pytest.raises(HiddenStateAlignmentError, match="EAGLE3"):
+        convert(raw)
+    # Simulate vLLM returning each output once in model order, including the teacher.
+    slots = [i for i, layer in enumerate([0, 4, 7, 12]) if layer in resolved or layer == 12]
+    expected = raw[:, slots]
+    with pytest.raises(HiddenStateAlignmentError, match="EAGLE3"):
+        convert(expected[:, :-1])
+    feature = convert(expected)
+    torch.testing.assert_close(feature.hidden_states[:, :-8], expected[:, :len(layers)].flatten(1))
+    torch.testing.assert_close(feature.hidden_states[:, -8:], norm(raw[:, -1]))
+
+
 def test_vllm_replay_initializes_norm_and_invalidates_old_cache(tmp_path, monkeypatch):
     from omegaconf import OmegaConf
     import transformers
